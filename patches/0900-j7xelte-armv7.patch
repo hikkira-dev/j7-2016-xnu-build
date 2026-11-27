@@ -36,6 +36,24 @@ index 336b1cc..5b6c64c 100644
  	case CPU_TYPE_ARM64:
  		switch (hostsubtype) {
  		case CPU_SUBTYPE_ARM64_V8:
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index bf21e22..035f016 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1668,6 +1668,13 @@ grade:
+ #endif
+ 
+ 	int cputype = cpu_type();
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	if (cputype == CPU_TYPE_ARM64 && imgp->ip_origcputype == CPU_TYPE_ARM &&
++	    !load_result.is_64bit_addr) {
++		/* The shared region follows the process ABI on this mixed-mode host. */
++		cputype = CPU_TYPE_ARM;
++	}
++#endif
+ 
+ 	uint32_t rsr_version = 0;
+ #if XNU_TARGET_OS_OSX
 diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
 index 19eb823..687f080 100644
 --- a/osfmk/arm64/genassym.c
