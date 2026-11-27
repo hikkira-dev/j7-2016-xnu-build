@@ -180,6 +180,74 @@ index bf21e22..ac06d31 100644
  			    p->p_name);
  		}
  	}
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index ee9f8de..e0519d9 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -144,6 +144,14 @@ commpage_populate(void)
+ 	*((uint16_t*)(_COMM_PAGE_VERSION + _COMM_PAGE_RW_OFFSET)) = (uint16_t) _COMM_PAGE_THIS_VERSION;
+ 
+ 	commpage_init_cpu_capabilities();
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	/* The legacy address is 4K into a 16K PTE. Mirror the CPU flags there. */
++	vm_offset_t ios6_offset = _COMM_PAGE32_IOS6_BASE_ADDRESS & PAGE_MASK;
++	if (ios6_offset != 0) {
++		vm_offset_t caps_offset = _COMM_PAGE_CPU_CAPABILITIES - _COMM_PAGE_START_ADDRESS;
++		*(uint32_t *)(kernel_data_addr + ios6_offset + caps_offset) = (uint32_t)_cpu_capabilities;
++	}
++#endif
+ 	commpage_set_timestamp(0, 0, 0, 0, 0);
+ 
+ 	if (_cpu_capabilities & kCache32) {
+diff --git a/osfmk/arm/cpu_capabilities.h b/osfmk/arm/cpu_capabilities.h
+index 2d88d08..7ac1a40 100644
+--- a/osfmk/arm/cpu_capabilities.h
++++ b/osfmk/arm/cpu_capabilities.h
+@@ -234,6 +234,7 @@ _Static_assert((_COMM_PAGE64_BASE_ADDRESS >= _COMM_PAGE64_NESTING_START) &&
+ #endif /* __LP64__ */
+ 
+ #define _COMM_PAGE32_BASE_ADDRESS               (0xFFFF4000)            /* Must be outside of normal map bounds */
++#define _COMM_PAGE32_IOS6_BASE_ADDRESS          (0xFFFF1000)
+ #define _COMM_PAGE32_RO_ADDRESS                 (0xFFFFC000)            /* Must be outside of normal map bounds */
+ #define _COMM_PAGE32_AREA_LENGTH                (_COMM_PAGE_AREA_LENGTH)
+ #define _COMM_PAGE32_TEXT_START                 (-1)
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index fc2096f..72831a0 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -10917,6 +10917,17 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ 	kr = pmap_enter_addr(commpage_pmap_default, _COMM_PAGE32_RO_ADDRESS, ro_data_pa, VM_PROT_READ, VM_PROT_NONE, VM_WIMG_USE_DEFAULT, TRUE);
+ 	assert(kr == KERN_SUCCESS);
+ 	pmap_update_tt3e(commpage_pmap_default, _COMM_PAGE32_RO_ADDRESS, PMAP_COMM_PAGE_PTE_TEMPLATE);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	int ios_init = 0;
++	PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init));
++	if (ios_init == 1) {
++		vm_map_address_t alias = _COMM_PAGE32_IOS6_BASE_ADDRESS & ~(vm_map_address_t)PAGE_MASK;
++		kr = pmap_enter_addr(commpage_pmap_default, alias, data_pa, VM_PROT_READ,
++		    VM_PROT_NONE, VM_WIMG_USE_DEFAULT, TRUE);
++		assert(kr == KERN_SUCCESS);
++		pmap_update_tt3e(commpage_pmap_default, alias, PMAP_COMM_PAGE_PTE_TEMPLATE);
++	}
++#endif
+ #if __ARM_MIXED_PAGE_SIZE__
+ 	/**
+ 	 * To handle 4K tasks a new view/pmap of the shared page is needed. These are a
+@@ -10945,6 +10956,14 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ 	kr = pmap_enter_addr(commpage_pmap_4k, _COMM_PAGE32_RO_ADDRESS, ro_data_pa, VM_PROT_READ, VM_PROT_NONE, VM_WIMG_USE_DEFAULT, TRUE);
+ 	assert(kr == KERN_SUCCESS);
+ 	pmap_update_tt3e(commpage_pmap_4k, _COMM_PAGE32_RO_ADDRESS, PMAP_COMM_PAGE_PTE_TEMPLATE);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (ios_init == 1) {
++		kr = pmap_enter_addr(commpage_pmap_4k, _COMM_PAGE32_IOS6_BASE_ADDRESS, data_pa,
++		    VM_PROT_READ, VM_PROT_NONE, VM_WIMG_USE_DEFAULT, TRUE);
++		assert(kr == KERN_SUCCESS);
++		pmap_update_tt3e(commpage_pmap_4k, _COMM_PAGE32_IOS6_BASE_ADDRESS, PMAP_COMM_PAGE_PTE_TEMPLATE);
++	}
++#endif
+ #endif
+ 
+ 	/* For manipulation in kernel, go straight to physical page */
 diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
 index 19eb823..687f080 100644
 --- a/osfmk/arm64/genassym.c
