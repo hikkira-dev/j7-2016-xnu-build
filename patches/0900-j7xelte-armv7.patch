@@ -36,6 +36,24 @@ index 336b1cc..5b6c64c 100644
  	case CPU_TYPE_ARM64:
  		switch (hostsubtype) {
  		case CPU_SUBTYPE_ARM64_V8:
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 7fd9be1..5c6e01c 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -124,6 +124,13 @@ unix_syscall(
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (is_saved_state32(state) && proc_getpid(proc) == 1 &&
++	    callp->sy_call == sysent[SYS_invalid].sy_call) {
++		printf("ARMv7 init: unsupported syscall %u PC=%08x\n",
++		    (unsigned int)code, (uint32_t)get_saved_state_pc(state));
++	}
++#endif
+ 	uthread->uu_flag |= UT_NOTCANCELPT;
+ 	uthread->syscall_code = code;
+ 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index bf21e22..ac06d31 100644
 --- a/bsd/kern/kern_exec.c
@@ -466,7 +484,7 @@ index be1b12e..ac8145a 100644
  	PUSH_FRAME
  	bl		EXT(ast_taken_user)							// Handle all ASTs, may return via continuation
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 87fb8a8..58581ef 100644
+index 87fb8a8..74d4d53 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -90,6 +90,11 @@
@@ -529,7 +547,7 @@ index 87fb8a8..58581ef 100644
  #if __has_feature(ptrauth_calls)
  	bool is_data_abort = (ESR_EC(esr) == ESR_EC_DABORT_EL0);
  	if (user_fault_addr_matches_pac_error_code(fault_addr, is_data_abort)) {
-@@ -1663,11 +1688,17 @@ handle_svc(arm_saved_state_t *state)
+@@ -1663,11 +1688,27 @@ handle_svc(arm_saved_state_t *state)
  	if (trap_no < 0) {
  		switch (trap_no) {
  		case MACH_ARM_TRAP_ABSTIME:
@@ -539,6 +557,16 @@ index 87fb8a8..58581ef 100644
 +				handle_mach_absolute_time_trap(state);
 +				return;
 +			}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++			if (is_saved_state32(state)) {
++				/* The ARMv7 time trap returns a uint64_t in r0 and r1. */
++				uint64_t now = mach_absolute_time();
++				arm_saved_state32_t *ss32 = saved_state32(state);
++				ss32->r[0] = (uint32_t)now;
++				ss32->r[1] = (uint32_t)(now >> 32);
++				return;
++			}
++#endif
 +			break;
  		case MACH_ARM_TRAP_CONTTIME:
 -			handle_mach_continuous_time_trap(state);
