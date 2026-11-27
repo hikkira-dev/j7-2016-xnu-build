@@ -37,7 +37,7 @@ index 336b1cc..5b6c64c 100644
  		switch (hostsubtype) {
  		case CPU_SUBTYPE_ARM64_V8:
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index bf21e22..036bcc1 100644
+index bf21e22..ac06d31 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -381,7 +381,7 @@ SYSCTL_INT(_kern, OID_AUTO, sugid_scripts, CTLFLAG_RW | CTLFLAG_LOCKED, &sugid_s
@@ -63,7 +63,21 @@ index bf21e22..036bcc1 100644
  
  	uint32_t rsr_version = 0;
  #if XNU_TARGET_OS_OSX
-@@ -4568,7 +4575,7 @@ bad:
+@@ -1879,6 +1886,13 @@ grade:
+ 			}
+ 			goto badtoolate;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		if (new_ptr_size == 4 && proc_getpid(p) == 1) {
++			printf("ARMv7 init: dyld entry=%08x main=%08x SP=%08x\n",
++			    (uint32_t)load_result.entry_point,
++			    (uint32_t)load_result.mach_header, (uint32_t)ap);
++		}
++#endif
+ 		error = task_set_dyld_info(task, load_result.all_image_info_addr,
+ 		    load_result.all_image_info_size);
+ 		if (error) {
+@@ -4568,7 +4582,7 @@ bad:
  	 * fire.
  	 */
  	if (error == 0) {
@@ -72,7 +86,7 @@ index bf21e22..036bcc1 100644
  
  		/*
  		 * Pay for our earlier safety; deliver the delayed signals from
-@@ -5032,8 +5039,8 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
+@@ -5032,8 +5046,8 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
   *
   * TODO:	Dynamic linker header address on stack is copied via suword()
   */
@@ -83,7 +97,7 @@ index bf21e22..036bcc1 100644
  {
  	struct image_params *imgp = NULL;
  	struct vnode_attr *vap = NULL;
-@@ -5160,7 +5167,7 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
+@@ -5160,7 +5174,7 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
  		ipc_task_enable(new_task);
  
  		exec_resettextvp(p, imgp);
@@ -92,7 +106,7 @@ index bf21e22..036bcc1 100644
  	}
  
  #if defined(HAS_APPLE_PAC)
-@@ -5338,6 +5345,11 @@ exit_with_error:
+@@ -5338,6 +5352,11 @@ exit_with_error:
  	return error;
  }
  
@@ -104,7 +118,7 @@ index bf21e22..036bcc1 100644
  
  /*
   * copyinptr
-@@ -6948,6 +6960,21 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+@@ -6948,6 +6967,21 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
  	 */
  	set_security_token(p);
  
@@ -126,7 +140,7 @@ index bf21e22..036bcc1 100644
  	return execve(p, &init_exec_args, retval);
  }
  
-@@ -7446,7 +7473,7 @@ proc_process_signature(proc_t p, os_reason_t *signature_failure_reason)
+@@ -7446,7 +7480,7 @@ proc_process_signature(proc_t p, os_reason_t *signature_failure_reason)
  }
  
  static int
@@ -135,7 +149,7 @@ index bf21e22..036bcc1 100644
  {
  	mach_port_t port = IPC_PORT_NULL;
  	kern_return_t kr = KERN_FAILURE;
-@@ -7507,10 +7534,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7507,10 +7541,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  #if XNU_TARGET_OS_OSX
@@ -149,7 +163,7 @@ index bf21e22..036bcc1 100644
  			boolean_t no_sandbox_entitled = FALSE;
  #if DEBUG || DEVELOPMENT
  			/*
-@@ -7548,14 +7576,14 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7548,14 +7583,14 @@ process_signature(proc_t p, struct image_params *imgp)
  			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
  			    "boot-arg set to true\n", p->p_name);
  #endif
@@ -384,10 +398,20 @@ index be1b12e..ac8145a 100644
  	PUSH_FRAME
  	bl		EXT(ast_taken_user)							// Handle all ASTs, may return via continuation
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 87fb8a8..9196ceb 100644
+index 87fb8a8..2278b48 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -645,10 +645,13 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+@@ -63,6 +63,9 @@
+ 
+ #include <sys/errno.h>
+ #include <sys/kdebug.h>
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <sys/proc.h>
++#endif
+ #include <kperf/kperf.h>
+ 
+ #include <kern/policy_internal.h>
+@@ -645,10 +648,13 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
  		    esr, VM_KERNEL_ADDRHIDE(far), VM_KERNEL_UNSLIDE(get_saved_state_pc(state)), 0, 0);
  	}
  
@@ -404,7 +428,7 @@ index 87fb8a8..9196ceb 100644
  		 */
  		if (is_user) {
  			panic("Exception on 2-byte instruction, "
-@@ -694,6 +697,14 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+@@ -694,6 +700,14 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
  	}
  
  	switch (class) {
@@ -419,7 +443,23 @@ index 87fb8a8..9196ceb 100644
  	case ESR_EC_SVC_64:
  		if (!is_saved_state64(state) || !is_user) {
  			panic("Invalid SVC_64 context");
-@@ -1663,11 +1674,17 @@ handle_svc(arm_saved_state_t *state)
+@@ -1476,6 +1490,15 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+ 	}
+ 
+ 	codes[1] = fault_addr;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (PSR64_IS_USER32(get_saved_state_cpsr(state)) && proc_selfpid() == 1) {
++		printf("ARMv7 init fault: PC=%08x FAR=%08x SP=%08x\n",
++		    (uint32_t)get_saved_state_pc(state), (uint32_t)fault_addr,
++		    (uint32_t)get_saved_state_sp(state));
++		printf("ARMv7 init fault: ESR=%08x CPSR=%08x result=%lld\n",
++		    esr, get_saved_state_cpsr(state), (long long)codes[0]);
++	}
++#endif
+ #if __has_feature(ptrauth_calls)
+ 	bool is_data_abort = (ESR_EC(esr) == ESR_EC_DABORT_EL0);
+ 	if (user_fault_addr_matches_pac_error_code(fault_addr, is_data_abort)) {
+@@ -1663,11 +1686,17 @@ handle_svc(arm_saved_state_t *state)
  	if (trap_no < 0) {
  		switch (trap_no) {
  		case MACH_ARM_TRAP_ABSTIME:
