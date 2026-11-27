@@ -37,9 +37,18 @@ index 336b1cc..5b6c64c 100644
  		switch (hostsubtype) {
  		case CPU_SUBTYPE_ARM64_V8:
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index bf21e22..035f016 100644
+index bf21e22..036bcc1 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
+@@ -381,7 +381,7 @@ SYSCTL_INT(_kern, OID_AUTO, sugid_scripts, CTLFLAG_RW | CTLFLAG_LOCKED, &sugid_s
+ static kern_return_t create_unix_stack(vm_map_t map, load_result_t* load_result, proc_t p);
+ static int copyoutptr(user_addr_t ua, user_addr_t ptr, int ptr_size);
+ static void exec_resettextvp(proc_t, struct image_params *);
+-static int process_signature(proc_t, struct image_params *);
++static int process_signature(proc_t, struct image_params *, uint32_t);
+ static void exec_prefault_data(proc_t, struct image_params *, load_result_t *);
+ static errno_t exec_handle_port_actions(struct image_params *imgp,
+     struct exec_port_actions *port_actions);
 @@ -1668,6 +1668,13 @@ grade:
  #endif
  
@@ -54,6 +63,109 @@ index bf21e22..035f016 100644
  
  	uint32_t rsr_version = 0;
  #if XNU_TARGET_OS_OSX
+@@ -4568,7 +4575,7 @@ bad:
+ 	 * fire.
+ 	 */
+ 	if (error == 0) {
+-		error = process_signature(p, imgp);
++		error = process_signature(p, imgp, 0);
+ 
+ 		/*
+ 		 * Pay for our earlier safety; deliver the delayed signals from
+@@ -5032,8 +5039,8 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
+  *
+  * TODO:	Dynamic linker header address on stack is copied via suword()
+  */
+-int
+-__mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
++static int
++execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
+ {
+ 	struct image_params *imgp = NULL;
+ 	struct vnode_attr *vap = NULL;
+@@ -5160,7 +5167,7 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
+ 		ipc_task_enable(new_task);
+ 
+ 		exec_resettextvp(p, imgp);
+-		error = process_signature(p, imgp);
++		error = process_signature(p, imgp, platform);
+ 	}
+ 
+ #if defined(HAS_APPLE_PAC)
+@@ -5338,6 +5345,11 @@ exit_with_error:
+ 	return error;
+ }
+ 
++int
++__mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
++{
++	return execve_with_platform(p, uap, 0);
++}
+ 
+ /*
+  * copyinptr
+@@ -6948,6 +6960,21 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ 	 */
+ 	set_security_token(p);
+ 
++#if XNU_TARGET_OS_OSX && defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	int ios_init = 0;
++	if (strcmp(path, "/sbin/launchd") == 0 &&
++	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++		struct __mac_execve_args args = {
++			.fname = init_exec_args.fname,
++			.argp = init_exec_args.argp,
++			.envp = init_exec_args.envp,
++			.mac_p = USER_ADDR_NULL,
++		};
++		/* The board boots an iOS root, so start its init with an explicit platform. */
++		return execve_with_platform(p, &args, PLATFORM_IOS);
++	}
++#endif
++
+ 	return execve(p, &init_exec_args, retval);
+ }
+ 
+@@ -7446,7 +7473,7 @@ proc_process_signature(proc_t p, os_reason_t *signature_failure_reason)
+ }
+ 
+ static int
+-process_signature(proc_t p, struct image_params *imgp)
++process_signature(proc_t p, struct image_params *imgp, uint32_t exec_platform __unused)
+ {
+ 	mach_port_t port = IPC_PORT_NULL;
+ 	kern_return_t kr = KERN_FAILURE;
+@@ -7507,10 +7534,11 @@ process_signature(proc_t p, struct image_params *imgp)
+ 	}
+ 
+ #if XNU_TARGET_OS_OSX
+-	/* Check for platform passed in spawn attr if iOS binary is being spawned */
++	/* Check the requested platform for an iOS executable. */
+ 	if (proc_platform(p) == PLATFORM_IOS) {
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+-		if (psa == NULL || psa->psa_platform == 0) {
++		uint32_t requested_platform = psa != NULL ? psa->psa_platform : exec_platform;
++		if (requested_platform == 0) {
+ 			boolean_t no_sandbox_entitled = FALSE;
+ #if DEBUG || DEVELOPMENT
+ 			/*
+@@ -7548,14 +7576,14 @@ process_signature(proc_t p, struct image_params *imgp)
+ 			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
+ 			    "boot-arg set to true\n", p->p_name);
+ #endif
+-		} else if (psa->psa_platform != PLATFORM_IOS) {
++		} else if (requested_platform != PLATFORM_IOS) {
+ 			/* Simulator binary spawned with wrong platform */
+ 			signature_failure_reason = os_reason_create(OS_REASON_EXEC,
+ 			    EXEC_EXIT_REASON_WRONG_PLATFORM);
+ 			error = EACCES;
+ 			goto done;
+ 		} else {
+-			printf("Allowing spawn of iOS binary %s since correct platform was passed in spawn\n",
++			printf("Starting iOS binary %s with an explicit iOS platform\n",
+ 			    p->p_name);
+ 		}
+ 	}
 diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
 index 19eb823..687f080 100644
 --- a/osfmk/arm64/genassym.c
