@@ -398,20 +398,22 @@ index be1b12e..ac8145a 100644
  	PUSH_FRAME
  	bl		EXT(ast_taken_user)							// Handle all ASTs, may return via continuation
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 87fb8a8..2278b48 100644
+index 87fb8a8..58581ef 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -63,6 +63,9 @@
+@@ -90,6 +90,11 @@
+ #error Should only be compiling for arm64.
+ #endif
  
- #include <sys/errno.h>
- #include <sys/kdebug.h>
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
-+#include <sys/proc.h>
++/* BSD KPI. Keep BSD type definitions out of the Mach exception handler. */
++extern int proc_selfpid(void);
 +#endif
- #include <kperf/kperf.h>
- 
- #include <kern/policy_internal.h>
-@@ -645,10 +648,13 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
++
+ #define TEST_CONTEXT32_SANITY(context) \
+ 	(context->ss.ash.flavor == ARM_SAVED_STATE32 && context->ss.ash.count == ARM_SAVED_STATE32_COUNT && \
+ 	 context->ns.nsh.flavor == ARM_NEON_SAVED_STATE32 && context->ns.nsh.count == ARM_NEON_SAVED_STATE32_COUNT)
+@@ -645,10 +650,13 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
  		    esr, VM_KERNEL_ADDRHIDE(far), VM_KERNEL_UNSLIDE(get_saved_state_pc(state)), 0, 0);
  	}
  
@@ -428,7 +430,7 @@ index 87fb8a8..2278b48 100644
  		 */
  		if (is_user) {
  			panic("Exception on 2-byte instruction, "
-@@ -694,6 +700,14 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+@@ -694,6 +702,14 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
  	}
  
  	switch (class) {
@@ -443,7 +445,7 @@ index 87fb8a8..2278b48 100644
  	case ESR_EC_SVC_64:
  		if (!is_saved_state64(state) || !is_user) {
  			panic("Invalid SVC_64 context");
-@@ -1476,6 +1490,15 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+@@ -1476,6 +1492,15 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
  	}
  
  	codes[1] = fault_addr;
@@ -459,7 +461,7 @@ index 87fb8a8..2278b48 100644
  #if __has_feature(ptrauth_calls)
  	bool is_data_abort = (ESR_EC(esr) == ESR_EC_DABORT_EL0);
  	if (user_fault_addr_matches_pac_error_code(fault_addr, is_data_abort)) {
-@@ -1663,11 +1686,17 @@ handle_svc(arm_saved_state_t *state)
+@@ -1663,11 +1688,17 @@ handle_svc(arm_saved_state_t *state)
  	if (trap_no < 0) {
  		switch (trap_no) {
  		case MACH_ARM_TRAP_ABSTIME:
