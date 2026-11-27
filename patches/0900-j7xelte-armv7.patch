@@ -1,0 +1,313 @@
+diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
+index 336b1cc..5b6c64c 100644
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -16,6 +16,9 @@
+ #include        <libkern/libkern.h>
+ #include        <machine/exec.h>
+ #include        <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++#include        <pexpert/pexpert.h>
++#endif
+ 
+ #if __arm64__
+ static cpu_subtype_t cpu_subtype32(void);
+@@ -81,6 +84,23 @@ grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t execf
+ 
+ 	switch (exectype) {
+ #if __arm64__
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	case CPU_TYPE_ARM: {
++		int enabled = 0;
++		(void)PE_parse_boot_argn("j7arm32", &enabled, sizeof(enabled));
++		if (enabled != 1 || hostsubtype != CPU_SUBTYPE_ARM_V8 || execfeatures != 0) {
++			return 0;
++		}
++		switch (execsubtype) {
++		case CPU_SUBTYPE_ARM_V7S:
++			return 6;
++		case CPU_SUBTYPE_ARM_V7:
++			return 5;
++		default:
++			return 0;
++		}
++	}
++#endif
+ 	case CPU_TYPE_ARM64:
+ 		switch (hostsubtype) {
+ 		case CPU_SUBTYPE_ARM64_V8:
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+index 19eb823..687f080 100644
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -85,6 +85,7 @@
+ #include <pexpert/arm64/boot.h>
+ #include <arm64/machine_machdep.h>
+ #include <arm64/proc_reg.h>
++#include <pexpert/arm64/board_config.h>
+ #include <prng/random.h>
+ #if HIBERNATION
+ #include <IOKit/IOHibernatePrivate.h>
+@@ -147,6 +148,26 @@ main(int     argc,
+ 	DECLARE("ARM_CONTEXT_SIZE", sizeof(arm_context_t));
+ 
+ 	DECLARE("SS_FLAVOR", offsetof(arm_context_t, ss.ash.flavor));
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	_Static_assert(offsetof(arm_context_t, ns.ns_32.v.q[0]) ==
++	    offsetof(arm_context_t, ns.ns_64.v.q[0]), "shared A32/A64 NEON register offsets");
++	DECLARE("J7_SS_FLAVOR32", ARM_SAVED_STATE32);
++	DECLARE("J7_SS32_R0", offsetof(arm_context_t, ss.ss_32.r[0]));
++	DECLARE("J7_SS32_R2", offsetof(arm_context_t, ss.ss_32.r[2]));
++	DECLARE("J7_SS32_R4", offsetof(arm_context_t, ss.ss_32.r[4]));
++	DECLARE("J7_SS32_R6", offsetof(arm_context_t, ss.ss_32.r[6]));
++	DECLARE("J7_SS32_R8", offsetof(arm_context_t, ss.ss_32.r[8]));
++	DECLARE("J7_SS32_R10", offsetof(arm_context_t, ss.ss_32.r[10]));
++	DECLARE("J7_SS32_R12", offsetof(arm_context_t, ss.ss_32.r[12]));
++	DECLARE("J7_SS32_SP", offsetof(arm_context_t, ss.ss_32.sp));
++	DECLARE("J7_SS32_LR", offsetof(arm_context_t, ss.ss_32.lr));
++	DECLARE("J7_SS32_PC", offsetof(arm_context_t, ss.ss_32.pc));
++	DECLARE("J7_SS32_CPSR", offsetof(arm_context_t, ss.ss_32.cpsr));
++	DECLARE("J7_SS32_ESR", offsetof(arm_context_t, ss.ss_32.esr));
++	DECLARE("J7_SS32_FAR", offsetof(arm_context_t, ss.ss_32.far));
++	DECLARE("J7_NS32_FPSR", offsetof(arm_context_t, ns.ns_32.fpsr));
++	DECLARE("J7_NS32_FPCR", offsetof(arm_context_t, ns.ns_32.fpcr));
++#endif
+ 	DECLARE("ARM_SAVED_STATE64", ARM_SAVED_STATE64);
+ 	DECLARE("ARM_SAVED_STATE64_COUNT", ARM_SAVED_STATE64_COUNT);
+ 
+diff --git a/osfmk/arm64/j7_arm32_vectors.inc b/osfmk/arm64/j7_arm32_vectors.inc
+new file mode 100644
+index 0000000..f50ae5a
+--- /dev/null
++++ b/osfmk/arm64/j7_arm32_vectors.inc
+@@ -0,0 +1,109 @@
++/* AArch32 exception entry for the Exynos 7870. X13 and X14 hold R13/R14. */
++.macro J7_EL0_32_SAVE
++	stp	x0, x1, [sp, #-16]!
++	mrs	x1, TPIDR_EL1
++	ldr	x0, [x1, ACT_CONTEXT]
++	stp	w2, w3, [x0, J7_SS32_R2]
++	stp	w4, w5, [x0, J7_SS32_R4]
++	stp	w6, w7, [x0, J7_SS32_R6]
++	stp	w8, w9, [x0, J7_SS32_R8]
++	stp	w10, w11, [x0, J7_SS32_R10]
++	str	w12, [x0, J7_SS32_R12]
++	str	w13, [x0, J7_SS32_SP]
++	str	w14, [x0, J7_SS32_LR]
++	ldp	x2, x3, [sp], #16
++	stp	w2, w3, [x0, J7_SS32_R0]
++	mrs	x2, ELR_EL1
++	str	w2, [x0, J7_SS32_PC]
++	mrs	x2, SPSR_EL1
++	str	w2, [x0, J7_SS32_CPSR]
++	mrs	x2, ESR_EL1
++	str	w2, [x0, J7_SS32_ESR]
++	mrs	x2, FAR_EL1
++	str	w2, [x0, J7_SS32_FAR]
++	mrs	x2, FPSR
++	str	w2, [x0, J7_NS32_FPSR]
++	mrs	x2, FPCR
++	str	w2, [x0, J7_NS32_FPCR]
++	msr	FPCR, xzr
++	stp	q0, q1, [x0, NS64_Q0]
++	stp	q2, q3, [x0, NS64_Q2]
++	stp	q4, q5, [x0, NS64_Q4]
++	stp	q6, q7, [x0, NS64_Q6]
++	stp	q8, q9, [x0, NS64_Q8]
++	stp	q10, q11, [x0, NS64_Q10]
++	stp	q12, q13, [x0, NS64_Q12]
++	stp	q14, q15, [x0, NS64_Q14]
++	msr	SPSel, #0
++	mov	x21, x0
++	mov	fp, xzr
++	mov	lr, xzr
++.endmacro
++
++.macro J7_EL0_32_RECOUNT
++#if PRECISE_USER_KERNEL_TIME
++	PUSH_FRAME
++	bl	EXT(recount_leave_user)
++	POP_FRAME
++	mov	x0, x21
++#endif
++.endmacro
++
++j7_el0_sync_32:
++	J7_EL0_32_SAVE
++	SWITCH_TO_KERN_STACK
++	J7_EL0_32_RECOUNT
++	b	EXT(fleh_synchronous)
++
++j7_el0_irq_32:
++	J7_EL0_32_SAVE
++	SWITCH_TO_INT_STACK
++	J7_EL0_32_RECOUNT
++	b	EXT(fleh_irq)
++
++j7_el0_fiq_32:
++	J7_EL0_32_SAVE
++	SWITCH_TO_INT_STACK
++	J7_EL0_32_RECOUNT
++	b	EXT(fleh_fiq)
++
++j7_el0_serror_32:
++	J7_EL0_32_SAVE
++	SWITCH_TO_KERN_STACK
++	J7_EL0_32_RECOUNT
++	b	EXT(fleh_serror)
++
++j7_el0_restore_32:
++	mov	x0, sp
++	ldr	w1, [x0, J7_SS32_PC]
++	msr	ELR_EL1, x1
++	ldr	w2, [x0, J7_SS32_CPSR]
++	/* Keep application flags and Thumb/IT state. Force unprivileged User mode. */
++	movz	w3, #0xfc20
++	movk	w3, #0xfe0f, lsl #16
++	and	w2, w2, w3
++	orr	w2, w2, #PSR_USER_MODE
++	msr	SPSR_EL1, x2
++	ldr	w1, [x0, J7_NS32_FPSR]
++	ldr	w2, [x0, J7_NS32_FPCR]
++	msr	FPSR, x1
++	msr	FPCR, x2
++	ldp	q0, q1, [x0, NS64_Q0]
++	ldp	q2, q3, [x0, NS64_Q2]
++	ldp	q4, q5, [x0, NS64_Q4]
++	ldp	q6, q7, [x0, NS64_Q6]
++	ldp	q8, q9, [x0, NS64_Q8]
++	ldp	q10, q11, [x0, NS64_Q10]
++	ldp	q12, q13, [x0, NS64_Q12]
++	ldp	q14, q15, [x0, NS64_Q14]
++	ldp	w2, w3, [x0, J7_SS32_R2]
++	ldp	w4, w5, [x0, J7_SS32_R4]
++	ldp	w6, w7, [x0, J7_SS32_R6]
++	ldp	w8, w9, [x0, J7_SS32_R8]
++	ldp	w10, w11, [x0, J7_SS32_R10]
++	ldr	w12, [x0, J7_SS32_R12]
++	ldr	w13, [x0, J7_SS32_SP]
++	ldr	w14, [x0, J7_SS32_LR]
++	mov	sp, x13
++	ldp	w0, w1, [x0, J7_SS32_R0]
++	ERET_CONTEXT_SYNCHRONIZING
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index be1b12e..ac8145a 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -284,6 +284,20 @@ Lel0_serror_vector_64:
+ 	MAP_KERNEL
+ 	BRANCH_TO_KVA_VECTOR el0_serror_vector_64_long, 11
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++#if __ARM_KERNEL_PROTECT__ || HAS_APPLE_PAC || XNU_MONITOR
++#error "The Exynos ARMv7 path requires the non-PAC vector layout"
++#endif
++	.align 7
++	b	j7_el0_sync_32
++	.align 7
++	b	j7_el0_irq_32
++	.align 7
++	b	j7_el0_fiq_32
++	.align 7
++	b	j7_el0_serror_32
++#endif
++
+ 	/* Fill out the rest of the page */
+ 	.align 12
+ 
+@@ -794,6 +808,14 @@ Lsp1_serror_str:
+ 	.text
+ 	.align 2
+ exception_return_dispatch:
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	ldr	w0, [x21, SS_FLAVOR]
++	cmp	w0, #J7_SS_FLAVOR32
++	b.ne	1f
++	mov	x28, xzr		// A32 does not use the A64 commpage PFZ fast path.
++	b	return_to_user
++1:
++#endif
+ 	ldr		w0, [x21, SS64_CPSR]
+ 	tst		w0, PSR64_MODE_EL_MASK
+ 	b.ne		EXT(return_to_kernel) // return to kernel if M[3:2] > 0
+@@ -958,6 +980,11 @@ exception_return_unint:
+ 	mrs		x3, TPIDR_EL1					// Load thread pointer
+ exception_return_unint_tpidr_x3:
+ 	mov		sp, x21						// Reload the pcb pointer
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	ldr	w0, [sp, SS_FLAVOR]
++	cmp	w0, #J7_SS_FLAVOR32
++	b.eq	j7_el0_restore_32
++#endif
+ 
+ #if !__ARM_KERNEL_PROTECT__
+ 	/*
+@@ -1094,6 +1121,10 @@ Lskip_ttbr1_switch:
+ 
+ 	ERET_CONTEXT_SYNCHRONIZING
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++#include "j7_arm32_vectors.inc"
++#endif
++
+ user_take_ast:
+ 	PUSH_FRAME
+ 	bl		EXT(ast_taken_user)							// Handle all ASTs, may return via continuation
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 87fb8a8..9196ceb 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -645,10 +645,13 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 		    esr, VM_KERNEL_ADDRHIDE(far), VM_KERNEL_UNSLIDE(get_saved_state_pc(state)), 0, 0);
+ 	}
+ 
+-	if (__improbable(ESR_INSTR_IS_2BYTES(esr))) {
++	bool allow_thumb = false;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	allow_thumb = is_user && is_saved_state32(state);
++#endif
++	if (__improbable(ESR_INSTR_IS_2BYTES(esr) && !allow_thumb)) {
+ 		/*
+-		 * We no longer support 32-bit, which means no 2-byte
+-		 * instructions.
++		 * AArch64 instructions are always four bytes.
+ 		 */
+ 		if (is_user) {
+ 			panic("Exception on 2-byte instruction, "
+@@ -694,6 +697,14 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 	}
+ 
+ 	switch (class) {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	case ESR_EC_SVC_32:
++		if (!is_user || !is_saved_state32(state)) {
++			panic("Invalid SVC_32 context");
++		}
++		handle_svc(state);
++		break;
++#endif
+ 	case ESR_EC_SVC_64:
+ 		if (!is_saved_state64(state) || !is_user) {
+ 			panic("Invalid SVC_64 context");
+@@ -1663,11 +1674,17 @@ handle_svc(arm_saved_state_t *state)
+ 	if (trap_no < 0) {
+ 		switch (trap_no) {
+ 		case MACH_ARM_TRAP_ABSTIME:
+-			handle_mach_absolute_time_trap(state);
+-			return;
++			if (is_saved_state64(state)) {
++				handle_mach_absolute_time_trap(state);
++				return;
++			}
++			break;
+ 		case MACH_ARM_TRAP_CONTTIME:
+-			handle_mach_continuous_time_trap(state);
+-			return;
++			if (is_saved_state64(state)) {
++				handle_mach_continuous_time_trap(state);
++				return;
++			}
++			break;
+ 		}
+ 
+ 		/* Counting perhaps better in the handler, but this is how it's been done */

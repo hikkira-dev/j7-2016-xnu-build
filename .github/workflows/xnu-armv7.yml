@@ -1,0 +1,102 @@
+name: Build J710F ARMv7 XNU
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+env:
+  DONOR_SHA: a264409e00c600085149cc69bfa70560f01d4651
+  DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+  MACOS_VERSION: "13.5"
+  KERNEL_CONFIG: DEVELOPMENT
+  MACHINE_CONFIG: A5XELTE
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch pinned sources
+        run: |
+          set -eu
+          git init -q donor
+          git -C donor remote add origin https://github.com/hoaan1911/ios-on7xelte.git
+          git -C donor sparse-checkout set xnu/patches
+          git -C donor fetch -q --depth 1 --filter=blob:none origin "$DONOR_SHA"
+          git -C donor checkout -q FETCH_HEAD
+
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 https://github.com/blacktop/darwin-xnu-build "$DXB_SHA"
+          git -C dxb checkout -q FETCH_HEAD
+          cp donor/xnu/patches/*.patch donor/xnu/patches/*.sh dxb/patches/
+          cp patches/0900-j7xelte-armv7.patch dxb/patches/
+
+          python3 - dxb/build.sh <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          old = 'ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"'
+          new = ('ARCHS="arm64" VALID_ARCHS="arm64" '
+                 'OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed '
+                 '-mcpu=cortex-a53 -march=armv8-a+crypto"')
+          text = path.read_text()
+          if text.count(old) != 1:
+              raise SystemExit('Unexpected pinned libfirehose build settings')
+          path.write_text(text.replace(old, new))
+          PY
+
+      - name: Set up the macOS build tools
+        run: |
+          set -eu
+          brew install jq gum bash cmake ninja
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes
+
+          xc=$(ls -d /Applications/Xcode_15*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$xc" ]; then
+            xc=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | head -1 || true)
+          fi
+          test -n "$xc"
+          echo "DEVELOPER_DIR=$xc/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$xc"
+          xcodebuild -version
+          xcrun --find iig
+
+      - name: Build XNU
+        working-directory: dxb
+        env:
+          MAKEFLAGS: "-k"
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee ../build.log
+
+      - name: Verify patch and collect kernel
+        run: |
+          set -eu
+          git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/patches/0900-j7xelte-armv7.patch"
+          kernel=dxb/fakeroot/System/Library/Kernels/kernel.development.a5xelte
+          test -s "$kernel"
+          mkdir -p out
+          cp "$kernel" out/
+          (cd out && shasum -a 256 kernel.development.a5xelte > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: j710f-armv7-xnu
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
