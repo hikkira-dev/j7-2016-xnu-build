@@ -1,3 +1,130 @@
+diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
+index c8f4275..f4631cf 100644
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -80,6 +80,11 @@ extern int hz;
+ 
+ static vm_offset_t emmc_regs;
+ static uint64_t emmc_first_lba, emmc_nsectors;
++/* Each record holds a USERDATA-relative sector and a sector count. */
++#define EMMC_ROOT_FILE_EXTENT_SIZE 16u
++#define EMMC_ROOT_FILE_MAX_EXTENTS 256u
++static const uint8_t *emmc_root_file_extents;
++static unsigned int emmc_root_file_extent_bytes;
+ static char emmc_partition_name[16] = "SYSTEM";
+ static dev_t emmc_bdev;
+ static bool emmc_ready;
+@@ -520,6 +525,43 @@ emmc_crc32(uint32_t crc, const uint8_t *data, size_t len)
+ 	return crc;
+ }
+ 
++static int
++emmc_configure_root_file(void)
++{
++	DTEntry node;
++	const void *property = NULL;
++	unsigned int size = 0;
++	if (SecureDTLookupEntry(NULL, "/a5xelte-emmc", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "root-file-extents", &property, &size) != kSuccess) {
++		return 0;
++	}
++	if (strcmp(emmc_partition_name, "USERDATA") || !size ||
++	    size % EMMC_ROOT_FILE_EXTENT_SIZE ||
++	    size / EMMC_ROOT_FILE_EXTENT_SIZE > EMMC_ROOT_FILE_MAX_EXTENTS) {
++		return EINVAL;
++	}
++
++	const uint8_t *extents = property;
++	uint64_t total = 0;
++	for (unsigned int offset = 0; offset < size; offset += EMMC_ROOT_FILE_EXTENT_SIZE) {
++		uint64_t first = emmc_le64(extents + offset);
++		uint64_t count = emmc_le64(extents + offset + 8);
++		if (!first || !count || first >= emmc_nsectors ||
++		    count > emmc_nsectors - first || count > emmc_nsectors - total) {
++			return EINVAL;
++		}
++		total += count;
++	}
++	emmc_root_file_extents = extents;
++	emmc_root_file_extent_bytes = size;
++	emmc_nsectors = total;
++	emmc_writable = false;
++	emmc_log_nsectors = 0;
++	printf("A5XELTE eMMC: HFSX file, %u extents, %llu sectors, read-only\n",
++	    size / EMMC_ROOT_FILE_EXTENT_SIZE, total);
++	return 0;
++}
++
+ static int
+ emmc_find_root_partition(void)
+ {
+@@ -534,6 +576,8 @@ emmc_find_root_partition(void)
+ 	}
+ 	emmc_first_lba = 0;
+ 	emmc_nsectors = 0;
++	emmc_root_file_extents = NULL;
++	emmc_root_file_extent_bytes = 0;
+ 	emmc_log_first_lba = 0;
+ 	emmc_log_nsectors = 0;
+ 	int error = emmc_read_sector(1, hdr);
+@@ -623,6 +667,11 @@ emmc_find_root_partition(void)
+ 	int enable_write = 0;
+ 	(void)PE_parse_boot_argn("emmcwrite", &enable_write, sizeof(enable_write));
+ 	emmc_writable = !strcmp(emmc_partition_name, "USERDATA") && enable_write == 1;
++	error = emmc_configure_root_file();
++	if (error) {
++		printf("A5XELTE eMMC: invalid root-file extents: %d\n", error);
++		return error;
++	}
+ 	printf("A5XELTE eMMC: GPT %s first=%llu sectors=%llu %s\n",
+ 	    emmc_partition_name, emmc_first_lba, emmc_nsectors,
+ 	    emmc_writable ? "writable" : "read-only");
+@@ -683,6 +732,27 @@ emmc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unuse
+ static uint32_t emmc_secsize = 512;
+ static uint8_t emmc_bounce[512];
+ 
++static uint32_t
++emmc_root_lba(uint64_t sector, uint32_t *sectors_left)
++{
++	if (emmc_root_file_extents == NULL) {
++		*sectors_left = (uint32_t)(emmc_nsectors - sector);
++		return (uint32_t)(emmc_first_lba + sector);
++	}
++	for (unsigned int offset = 0; offset < emmc_root_file_extent_bytes;
++	    offset += EMMC_ROOT_FILE_EXTENT_SIZE) {
++		const uint8_t *extent = emmc_root_file_extents + offset;
++		uint64_t count = emmc_le64(extent + 8);
++		if (sector < count) {
++			*sectors_left = (uint32_t)(count - sector);
++			return (uint32_t)(emmc_first_lba + emmc_le64(extent) + sector);
++		}
++		sector -= count;
++	}
++	*sectors_left = 0;
++	return 0;
++}
++
+ static void
+ emmc_strategy(buf_t bp)
+ {
+@@ -716,9 +786,14 @@ emmc_strategy(buf_t bp)
+ 		uint64_t pos = off + n;
+ 		uint32_t skip = pos & 511u;
+ 		uint32_t take = MIN(count - n, 512u - skip);
+-		uint32_t lba = (uint32_t)(emmc_first_lba + pos / 512u);
+-		if (emmc_fast && (buf_flags(bp) & B_READ) && skip == 0 && count - n >= 1024u) {
+-			uint32_t run = MIN((count - n) / 512u, EMMC_MAX_RUN);
++		uint32_t sectors_left;
++		uint32_t lba = emmc_root_lba(pos / 512u, &sectors_left);
++		if (!sectors_left) {
++			error = EIO;
++			break;
++		}
++		if (emmc_fast && (buf_flags(bp) & B_READ) && skip == 0 && count - n >= 1024u && sectors_left >= 2) {
++			uint32_t run = MIN(MIN((count - n) / 512u, EMMC_MAX_RUN), sectors_left);
+ 			error = emmc_read_sectors(lba, run, (uint8_t *)vaddr + n);
+ 			if (error) {
+ 				break;
 diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
 index 336b1cc..5b6c64c 100644
 --- a/bsd/dev/arm/kern_machdep.c
@@ -198,6 +325,87 @@ index bf21e22..ac06d31 100644
  			    p->p_name);
  		}
  	}
+diff --git a/bsd/kern/syscalls.master b/bsd/kern/syscalls.master
+index 5b8e184..39342d7 100644
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -661,7 +661,11 @@
+ 436	AUE_NULL	ALL	{ int nosys(void); }
+ #endif
+ 437	AUE_NULL	ALL	{ int nosys(void); } { old shared_region_slide_np }
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++438	AUE_NULL	ALL	{ int j7_shared_region_map_and_slide(int fd, uint32_t count, const struct shared_file_mapping_np *mappings, uint32_t slide, uint64_t *slide_start, uint32_t slide_size) NO_SYSCALL_STUB; }
++#else
+ 438	AUE_NULL	ALL	{ int nosys(void); } { old shared_region_map_and_slide_np }
++#endif
+ 439	AUE_NULL	ALL	{ int kas_info(int selector, void *value, size_t *size); }
+ #if CONFIG_MEMORYSTATUS
+ 440	AUE_NULL	ALL	{ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, user_addr_t buffer, size_t buffersize); }
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 336c84d..b40c6ac 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -117,6 +117,9 @@
+ #endif
+ 
+ #include <kern/bits.h>
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <pexpert/pexpert.h>
++#endif
+ 
+ #if CONFIG_CSR
+ #include <sys/csr.h>
+@@ -2859,6 +2862,50 @@ shared_region_map_and_slide_cleanup(
+  */
+ #define SFM_MAX       (_SR_FILE_MAPPINGS_MAX_FILES * 8)     /* max mapping structs allowed to pass in */
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++int
++j7_shared_region_map_and_slide(struct proc *p,
++    struct j7_shared_region_map_and_slide_args *uap, __unused int *retvalp)
++{
++	int ios_init = 0;
++	if (proc_getpid(p) != 1 || task_get_64bit_addr(current_task()) ||
++	    !PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) || ios_init != 1) {
++		return ENOSYS;
++	}
++
++	struct shared_file_mapping_np legacy[8];
++	struct shared_file_mapping_slide_np maps[8];
++	if (uap->fd < 0 || uap->count == 0 || uap->count > 8) {
++		return EINVAL;
++	}
++	int error = shared_region_copyin(p, uap->mappings, uap->count, sizeof(legacy[0]), legacy);
++	if (error) {
++		return error;
++	}
++	for (unsigned int i = 0; i < uap->count; ++i) {
++		/* Legacy dyld already applied its slide to the supplied virtual addresses. */
++		bool slid = (legacy[i].sfm_max_prot & VM_PROT_SLIDE) != 0;
++		maps[i] = (struct shared_file_mapping_slide_np){
++			.sms_address = legacy[i].sfm_address,
++			.sms_size = legacy[i].sfm_size,
++			.sms_file_offset = legacy[i].sfm_file_offset,
++			.sms_slide_start = slid ? uap->slide_start : 0,
++			.sms_slide_size = slid ? uap->slide_size : 0,
++			.sms_max_prot = legacy[i].sfm_max_prot,
++			.sms_init_prot = legacy[i].sfm_init_prot,
++		};
++	}
++	struct shared_file_np file = {
++		.sf_fd = uap->fd,
++		.sf_mappings_count = uap->count,
++		.sf_slide = uap->slide,
++	};
++	error = _shared_region_map_and_slide(p, 1, &file, uap->count, maps);
++	printf("ARMv7 init: shared cache mapping returned %d\n", error);
++	return error;
++}
++#endif
++
+ /*
+  * This is the new interface for setting up shared region mappings.
+  *
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
 index ee9f8de..e0519d9 100644
 --- a/osfmk/arm/commpage/commpage.c
