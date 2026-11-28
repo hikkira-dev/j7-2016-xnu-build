@@ -1154,7 +1154,7 @@ index 87fb8a8..facfc6b 100644
  #if MACH_ASSERT
  	kern_allocation_name_t
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..393ac5b 100644
+index 9771464..5775572 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -73,6 +73,8 @@
@@ -1176,7 +1176,7 @@ index 9771464..393ac5b 100644
  {
  	mach_msg_size_t         len_copied;
  	mach_msg_size_t         descriptors;
-@@ -733,7 +736,53 @@ mach_msg_copyin_user_header(
+@@ -733,7 +736,54 @@ mach_msg_copyin_user_header(
  		/* desc count bound check in mach_msg_trap_send() */
  	}
  
@@ -1194,6 +1194,7 @@ index 9771464..393ac5b 100644
 +	case 3229: /* mach_port_set_context */
 +		known_query = msg_size == request_prefix + 3 * sizeof(int32_t);
 +		break;
++	case 1000: /* clock_get_time */
 +	case 3404: /* mach_ports_lookup */
 +		known_query = msg_size == sizeof(mach_msg_user_header_t);
 +		break;
@@ -1231,7 +1232,7 @@ index 9771464..393ac5b 100644
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
  		/*
  		 * this should be MACH_SEND_INVALID_OPTIONS,
-@@ -985,11 +1034,12 @@ mach_msg_overwrite_trap(
+@@ -985,11 +1035,12 @@ mach_msg_overwrite_trap(
  	 */
  	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
  	option32 &= ~MACH_SEND_FILTER_NONFATAL;
@@ -1245,7 +1246,7 @@ index 9771464..393ac5b 100644
  		if (mr != MACH_MSG_SUCCESS) {
  			return mr;
  		}
-@@ -997,7 +1047,7 @@ mach_msg_overwrite_trap(
+@@ -997,7 +1048,7 @@ mach_msg_overwrite_trap(
  
  	if (option32 & MACH_SEND_MSG) {
  		/* send_size is bound checked */
@@ -1254,7 +1255,7 @@ index 9771464..393ac5b 100644
  		    msg_timeout, priority, filter_nonfatal,
  		    user_header, send_size, 0, desc_count);
  	}
-@@ -1029,6 +1079,12 @@ mach_msg_overwrite_trap(
+@@ -1029,6 +1080,12 @@ mach_msg_overwrite_trap(
  	}
  
  end:
