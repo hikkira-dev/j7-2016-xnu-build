@@ -384,6 +384,26 @@ index 5b8e184..39342d7 100644
  439	AUE_NULL	ALL	{ int kas_info(int selector, void *value, size_t *size); }
  #if CONFIG_MEMORYSTATUS
  440	AUE_NULL	ALL	{ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, user_addr_t buffer, size_t buffersize); }
+diff --git a/bsd/sys/stat.h b/bsd/sys/stat.h
+index a742766..fdef753 100644
+--- a/bsd/sys/stat.h
++++ b/bsd/sys/stat.h
+@@ -368,12 +368,10 @@ struct user32_stat64 {
+ 	__uint32_t      st_gen;                                 /* file generation number */
+ 	__uint32_t      st_lspare;                              /* RESERVED: DO NOT USE! */
+ 	__int64_t       st_qspare[2];                   /* RESERVED: DO NOT USE! */
+-#if defined(__x86_64__)
++#if defined(__x86_64__) || (defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT)
+ /*
+- * This packing is required to ensure symmetry between userspace and kernelspace
+- * when the kernel is 64-bit and the user application is 32-bit. All currently
+- * supported ARM slices (arm64/armv7k/arm64_32) contain the same struct
+- * alignment ABI so this packing isn't needed for ARM.
++ * The 32-bit x86 and legacy ARMv7 Darwin ABIs align the 64-bit fields
++ * in this user structure to four bytes. In particular, st_size is at 0x3c.
+  */
+ } __attribute__((packed, aligned(4)));
+ #else
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
 index 336c84d..b40c6ac 100644
 --- a/bsd/vm/vm_unix.c
