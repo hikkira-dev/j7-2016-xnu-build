@@ -988,6 +988,75 @@ index 87fb8a8..d29b110 100644
  		}
  
  		/* Counting perhaps better in the handler, but this is how it's been done */
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index 9771464..7135e36 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -73,6 +73,8 @@
+ #include <mach/mach_types.h>
+ #include <mach/kern_return.h>
+ #include <mach/port.h>
++#include <mach/ndr.h>
++#include <pexpert/pexpert.h>
+ #include <mach/message.h>
+ #include <mach/mig_errors.h>
+ #include <mach/mach_traps.h>
+@@ -691,7 +693,8 @@ mach_msg_copyin_user_header(
+ 	mach_vm_address_t       msg_addr,
+ 	mach_msg_size_t         msg_size,
+ 	mach_msg_user_header_t  *header,
+-	mach_msg_size_t         *desc_count)
++	mach_msg_size_t         *desc_count,
++	mach_msg_option64_t     *send_options)
+ {
+ 	mach_msg_size_t         len_copied;
+ 	mach_msg_size_t         descriptors;
+@@ -733,7 +736,21 @@ mach_msg_copyin_user_header(
+ 		/* desc count bound check in mach_msg_trap_send() */
+ 	}
+ 
+-	if (!mach_msg_legacy_allowed(&user_base.header)) {
++	bool translate_task_query = false;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	/* Translate the simple task_get_special_port request from iOS 6 init. */
++	int ios_init = 0;
++	task_t task = current_task();
++	translate_task_query = user_base.header.msgh_id == 3409 &&
++	    !(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
++	    msg_size == sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t) + sizeof(int32_t) &&
++	    task_pid(task) == 1 && !task_has_64Bit_addr(task) &&
++	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++#endif
++	if (translate_task_query) {
++		/* Apply mach_msg2's kernel-object destination check on copyin. */
++		*send_options |= MACH64_MACH_MSG2 | MACH64_SEND_KOBJECT_CALL;
++	} else if (!mach_msg_legacy_allowed(&user_base.header)) {
+ 		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
+ 		/*
+ 		 * this should be MACH_SEND_INVALID_OPTIONS,
+@@ -985,11 +1002,12 @@ mach_msg_overwrite_trap(
+ 	 */
+ 	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
+ 	option32 &= ~MACH_SEND_FILTER_NONFATAL;
++	mach_msg_option64_t send_options = option32;
+ 
+ 	KDBG(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_INFO) | DBG_FUNC_START);
+ 
+ 	if (option32 & MACH_SEND_MSG) {
+-		mr = mach_msg_copyin_user_header(msg_addr, send_size, &user_header, &desc_count);
++		mr = mach_msg_copyin_user_header(msg_addr, send_size, &user_header, &desc_count, &send_options);
+ 		if (mr != MACH_MSG_SUCCESS) {
+ 			return mr;
+ 		}
+@@ -997,7 +1015,7 @@ mach_msg_overwrite_trap(
+ 
+ 	if (option32 & MACH_SEND_MSG) {
+ 		/* send_size is bound checked */
+-		mr = mach_msg_trap_send(msg_addr, 0, (mach_msg_option64_t)option32,
++		mr = mach_msg_trap_send(msg_addr, 0, send_options,
+ 		    msg_timeout, priority, filter_nonfatal,
+ 		    user_header, send_size, 0, desc_count);
+ 	}
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 index 264b359..7b2ab27 100644
 --- a/osfmk/vm/vm_shared_region.c
