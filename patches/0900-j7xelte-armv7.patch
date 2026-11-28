@@ -369,21 +369,20 @@ index bf21e22..ac06d31 100644
  		}
  	}
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index a29409d..3d28128 100644
+index a29409d..b7f9e92 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -131,6 +131,10 @@
+@@ -131,6 +131,9 @@
  #include <kern/policy_internal.h>
  #include <kern/exc_guard.h>
  #include <kern/backtrace.h>
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
 +#include <arm/thread.h>
-+#include <vm/vm_shared_region.h>
 +#endif
  
  #include <vm/vm_protos.h>
  #include <os/log.h>
-@@ -1791,6 +1795,29 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -1791,6 +1794,23 @@ proc_handle_critical_exit(proc_t p, int rv)
  
  	char *exit_reason_desc = exit_reason_get_string_desc(p->p_exit_reason);
  
@@ -392,14 +391,8 @@ index a29409d..3d28128 100644
 +		arm_saved_state_t *state = find_user_regs(current_thread());
 +		if (state != NULL && is_saved_state32(state)) {
 +			arm_saved_state32_t *regs = saved_state32(state);
-+			uint64_t slide = 0;
-+			vm_shared_region_t region = vm_shared_region_get(current_task());
-+			if (region != NULL) {
-+				slide = region->sr_slide;
-+				vm_shared_region_deallocate(region);
-+			}
-+			printf("ARMv7 PID1 exit: pc=%08x lr=%08x sp=%08x fp=%08x cpsr=%08x slide=%llx\n",
-+			    regs->pc, regs->lr, regs->sp, regs->r[7], regs->cpsr, (unsigned long long)slide);
++			printf("ARMv7 PID1 exit: pc=%08x lr=%08x sp=%08x fp=%08x cpsr=%08x\n",
++			    regs->pc, regs->lr, regs->sp, regs->r[7], regs->cpsr);
 +			uintptr_t frames[4] = {};
 +			struct backtrace_user_info info = BTUINFO_INIT;
 +			unsigned int count = backtrace_user(frames, 4, NULL, &info);
@@ -531,7 +524,7 @@ index a742766..fdef753 100644
  } __attribute__((packed, aligned(4)));
  #else
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index 336c84d..3865924 100644
+index 336c84d..810af3b 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
 @@ -117,6 +117,9 @@
@@ -604,7 +597,7 @@ index 336c84d..3865924 100644
 +		.sf_slide = uap->slide,
 +	};
 +	error = _shared_region_map_and_slide(p, 1, &file, count, maps);
-+	printf("ARMv7 init: shared cache mapping returned %d\n", error);
++	printf("ARMv7 init: shared cache mapping returned %d (slide=%x)\n", error, uap->slide);
 +	return error;
 +}
 +#endif
