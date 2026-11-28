@@ -1027,7 +1027,7 @@ index 87fb8a8..d29b110 100644
  
  		/* Counting perhaps better in the handler, but this is how it's been done */
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..60f4ebf 100644
+index 9771464..571a88d 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -73,6 +73,8 @@
@@ -1061,8 +1061,8 @@ index 9771464..60f4ebf 100644
 +	const mach_msg_size_t thread_policy_min_size = request_prefix + 3 * sizeof(int32_t);
 +	bool known_query = false;
 +	switch (user_base.header.msgh_id) {
-+	case 3218: /* mach_port_set_attributes, with one port limits word */
-+		known_query = msg_size == request_prefix + 4 * sizeof(int32_t);
++	case 3218: /* mach_port_set_attributes, with four inline info words */
++		known_query = msg_size == request_prefix + 7 * sizeof(int32_t);
 +		break;
 +	case 3229: /* mach_port_set_context */
 +		known_query = msg_size == request_prefix + 3 * sizeof(int32_t);
