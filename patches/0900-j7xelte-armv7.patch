@@ -1186,7 +1186,7 @@ index 87fb8a8..facfc6b 100644
  #if MACH_ASSERT
  	kern_allocation_name_t
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..4bed9dd 100644
+index 9771464..5e52a3a 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -73,6 +73,8 @@
@@ -1219,7 +1219,7 @@ index 9771464..4bed9dd 100644
  {
  	mach_msg_size_t         len_copied;
  	mach_msg_size_t         descriptors;
-@@ -733,7 +740,75 @@ mach_msg_copyin_user_header(
+@@ -733,7 +740,79 @@ mach_msg_copyin_user_header(
  		/* desc count bound check in mach_msg_trap_send() */
  	}
  
@@ -1280,6 +1280,10 @@ index 9771464..4bed9dd 100644
 +		    msg_size <= thread_policy_min_size + 5 * sizeof(int32_t);
 +		break;
 +	}
++	const mach_msg_id_t request_id = user_base.header.msgh_id;
++	const bool launchd_child_request = request_id == 3409 || /* task_get_special_port */
++	    request_id == 206 || /* host_get_clock_service */
++	    request_id == 1000; /* clock_get_time */
 +	int ios_init = 0;
 +	task_t task = current_task();
 +	translate_init_request = known_request &&
@@ -1287,7 +1291,7 @@ index 9771464..4bed9dd 100644
 +	    !task_has_64Bit_addr(task) &&
 +	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
 +	    (task_pid(task) == 1 ||
-+	    (user_base.header.msgh_id == 3409 && j7_armv7_launchd_child()));
++	    (launchd_child_request && j7_armv7_launchd_child()));
 +#endif
 +	if (translate_init_request) {
 +		/* Apply mach_msg2's kernel-object destination check on copyin. */
@@ -1296,7 +1300,7 @@ index 9771464..4bed9dd 100644
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
  		/*
  		 * this should be MACH_SEND_INVALID_OPTIONS,
-@@ -985,11 +1060,12 @@ mach_msg_overwrite_trap(
+@@ -985,11 +1064,12 @@ mach_msg_overwrite_trap(
  	 */
  	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
  	option32 &= ~MACH_SEND_FILTER_NONFATAL;
@@ -1310,7 +1314,7 @@ index 9771464..4bed9dd 100644
  		if (mr != MACH_MSG_SUCCESS) {
  			return mr;
  		}
-@@ -997,7 +1073,7 @@ mach_msg_overwrite_trap(
+@@ -997,7 +1077,7 @@ mach_msg_overwrite_trap(
  
  	if (option32 & MACH_SEND_MSG) {
  		/* send_size is bound checked */
@@ -1319,7 +1323,7 @@ index 9771464..4bed9dd 100644
  		    msg_timeout, priority, filter_nonfatal,
  		    user_header, send_size, 0, desc_count);
  	}
-@@ -1029,6 +1105,12 @@ mach_msg_overwrite_trap(
+@@ -1029,6 +1109,12 @@ mach_msg_overwrite_trap(
  	}
  
  end:
