@@ -1027,7 +1027,7 @@ index 87fb8a8..d29b110 100644
  
  		/* Counting perhaps better in the handler, but this is how it's been done */
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..b5a3283 100644
+index 9771464..f592c6d 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -73,6 +73,8 @@
@@ -1049,30 +1049,34 @@ index 9771464..b5a3283 100644
  {
  	mach_msg_size_t         len_copied;
  	mach_msg_size_t         descriptors;
-@@ -733,7 +736,21 @@ mach_msg_copyin_user_header(
+@@ -733,7 +736,25 @@ mach_msg_copyin_user_header(
  		/* desc count bound check in mach_msg_trap_send() */
  	}
  
 -	if (!mach_msg_legacy_allowed(&user_base.header)) {
-+	bool translate_task_query = false;
++	bool translate_init_query = false;
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
-+	/* Translate the simple task_get_special_port request from iOS 6 init. */
++	/* Match the scalar MIG requests sent by the original iOS 6 stubs. */
++	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
++	bool known_query = (user_base.header.msgh_id == 3409 &&
++	    msg_size == request_prefix + sizeof(int32_t)) || /* task_get_special_port */
++	    (user_base.header.msgh_id == 200 &&
++	    msg_size == request_prefix + 2 * sizeof(int32_t)); /* host_info */
 +	int ios_init = 0;
 +	task_t task = current_task();
-+	translate_task_query = user_base.header.msgh_id == 3409 &&
-+	    !(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
-+	    msg_size == sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t) + sizeof(int32_t) &&
++	translate_init_query = known_query &&
++	    user_base.header.msgh_bits == MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) &&
 +	    task_pid(task) == 1 && !task_has_64Bit_addr(task) &&
 +	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
 +#endif
-+	if (translate_task_query) {
++	if (translate_init_query) {
 +		/* Apply mach_msg2's kernel-object destination check on copyin. */
 +		*send_options |= MACH64_MACH_MSG2 | MACH64_SEND_KOBJECT_CALL;
 +	} else if (!mach_msg_legacy_allowed(&user_base.header)) {
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
  		/*
  		 * this should be MACH_SEND_INVALID_OPTIONS,
-@@ -985,11 +1002,12 @@ mach_msg_overwrite_trap(
+@@ -985,11 +1006,12 @@ mach_msg_overwrite_trap(
  	 */
  	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
  	option32 &= ~MACH_SEND_FILTER_NONFATAL;
@@ -1086,7 +1090,7 @@ index 9771464..b5a3283 100644
  		if (mr != MACH_MSG_SUCCESS) {
  			return mr;
  		}
-@@ -997,7 +1015,7 @@ mach_msg_overwrite_trap(
+@@ -997,7 +1019,7 @@ mach_msg_overwrite_trap(
  
  	if (option32 & MACH_SEND_MSG) {
  		/* send_size is bound checked */
@@ -1095,13 +1099,14 @@ index 9771464..b5a3283 100644
  		    msg_timeout, priority, filter_nonfatal,
  		    user_header, send_size, 0, desc_count);
  	}
-@@ -1029,6 +1047,11 @@ mach_msg_overwrite_trap(
+@@ -1029,6 +1051,12 @@ mach_msg_overwrite_trap(
  	}
  
  end:
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
 +	if (send_options & MACH64_MACH_MSG2) {
-+		printf("ARMv7 PID1 task_get_special_port IPC: %x\n", (unsigned int)mr);
++		printf("ARMv7 PID1 Mach IPC: id=%x result=%x\n",
++		    (unsigned int)user_header.msgh_id, (unsigned int)mr);
 +	}
 +#endif
  	/* unblock call is idempotent */
