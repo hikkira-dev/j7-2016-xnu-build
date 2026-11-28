@@ -1357,3 +1357,133 @@ index 264b359..7b2ab27 100644
  
  	assert(!sub_map->disable_vmentry_reuse);
  	sub_map->is_nested_map = TRUE;
+diff --git a/bsd/pthread/sweet_libpthread/kern/kern_support.c b/bsd/pthread/sweet_libpthread/kern/kern_support.c
+--- a/bsd/pthread/sweet_libpthread/kern/kern_support.c
++++ b/bsd/pthread/sweet_libpthread/kern/kern_support.c
+@@ -104,6 +104,11 @@
+ 
+ #include "kern/kern_internal.h"
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <pexpert/pexpert.h>
++#include <sys/proc.h>
++#endif
++
+ #ifndef WQ_SETUP_EXIT_THREAD
+ #define WQ_SETUP_EXIT_THREAD    8
+ #endif
+@@ -263,9 +268,47 @@
+ 	unsigned int policy, importance;
+ 	uint32_t tsd_offset;
+ 	bool start_suspended = (flags & PTHREAD_START_SUSPENDED);
++	bool kernel_stack = false;
++	vm_map_t stack_map = NULL;
++	mach_vm_offset_t stack_base = 0;
++	mach_vm_size_t stack_allocation = 0;
++	user_addr_t stack_arg = user_stack;
+ 
+ 	if (pthread_kern->proc_get_register(p) == 0) {
+ 		return EINVAL;
++	}
++
++	if ((flags & PTHREAD_START_CUSTOM) == 0) {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		int ios_init = 0;
++		kernel_stack = !proc_is64bit_data(p) && proc_selfpid() == 1 &&
++		    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++#endif
++		if (!kernel_stack || user_pthread != 0 || user_stack < 16 ||
++		    (user_stack & 15) != 0) {
++			return EINVAL;
++		}
++
++		/* The old ARM trampoline receives the stack size in r4. */
++		stack_map = pthread_kern->current_map();
++		mach_vm_size_t guard_size = vm_map_page_size(stack_map);
++		int pthread_size = pthread_kern->proc_get_pthsize(p);
++		if (pthread_size <= 0 || user_stack > UINT32_MAX - guard_size - (unsigned int)pthread_size) {
++			return EINVAL;
++		}
++		stack_allocation = guard_size + user_stack + (unsigned int)pthread_size;
++		kret = mach_vm_allocate(stack_map, &stack_base, stack_allocation,
++		    VM_MAKE_TAG(VM_MEMORY_STACK) | VM_FLAGS_ANYWHERE);
++		if (kret != KERN_SUCCESS) {
++			return ENOMEM;
++		}
++		kret = mach_vm_protect(stack_map, stack_base, guard_size, FALSE, VM_PROT_NONE);
++		if (kret != KERN_SUCCESS) {
++			(void)mach_vm_deallocate(stack_map, stack_base, stack_allocation);
++			return ENOMEM;
++		}
++		user_pthread = stack_base + guard_size + user_stack;
++		user_stack = user_pthread - 16;
+ 	}
+ 
+ 	PTHREAD_TRACE(pthread_thread_create | DBG_FUNC_START, flags, 0, 0, 0);
+@@ -273,8 +316,12 @@
+ 	/* Create thread and make it immovable, do not pin control port yet */
+ 	kret = pthread_kern->thread_create_immovable(ctask, &th);
+ 	
+-	if (kret != KERN_SUCCESS)
+-		return(ENOMEM);
++	if (kret != KERN_SUCCESS) {
++		if (kernel_stack) {
++			(void)mach_vm_deallocate(stack_map, stack_base, stack_allocation);
++		}
++		return ENOMEM;
++	}
+ 	thread_reference(th);
+ 
+ 	pthread_kern->thread_set_tag(th, THREAD_TAG_PTHREAD);
+@@ -287,11 +334,6 @@
+ 	
+ 	if (!MACH_PORT_VALID(th_thport)) {
+ 		error = EMFILE; // userland will convert this into a crash
+-		goto out;
+-	}
+-
+-	if ((flags & PTHREAD_START_CUSTOM) == 0) {
+-		error = EINVAL;
+ 		goto out;
+ 	}
+ 
+@@ -370,13 +412,17 @@
+ 			.r[1] = (uint32_t)th_thport,
+ 			.r[2] = (uint32_t)user_func,    /* golang wants this */
+ 			.r[3] = (uint32_t)user_funcarg, /* golang wants this */
+-			.r[4] = (uint32_t)user_stack,   /* golang wants this */
++			.r[4] = (uint32_t)stack_arg,    /* golang wants this */
+ 			.r[5] = (uint32_t)flags,
+ 
+ 			.sp   = (uint32_t)user_stack,
+ 		};
+ 
+-		(void)pthread_kern->thread_set_wq_state32(th, (thread_state_t)&state);
++		kret = pthread_kern->thread_set_wq_state32(th, (thread_state_t)&state);
++		if (kret != KERN_SUCCESS) {
++			error = EINVAL;
++			goto out;
++		}
+ 	}
+ #else
+ #error bsdthread_create  not defined for this architecture
+@@ -447,12 +493,18 @@
+ 	return(0);
+ 
+ out:
+-	(void)pthread_kern->mach_port_deallocate(pthread_kern->task_get_ipcspace(ctask), th_thport);
+ 	if (pthread_kern->thread_will_park_or_terminate) {
+ 		pthread_kern->thread_will_park_or_terminate(th);
+ 	}
++	/* Termination releases the pin before dropping the send right. */
+ 	(void)thread_terminate(th);
++	if (MACH_PORT_VALID(th_thport)) {
++		(void)pthread_kern->mach_port_deallocate(pthread_kern->task_get_ipcspace(ctask), th_thport);
++	}
+ 	(void)thread_deallocate(th);
++	if (kernel_stack) {
++		(void)mach_vm_deallocate(stack_map, stack_base, stack_allocation);
++	}
+ 	return(error);
+ }
+ 
