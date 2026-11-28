@@ -406,6 +406,60 @@ index a29409d..b7f9e92 100644
  	if (p->p_exit_reason == OS_REASON_NULL) {
  		printf("pid %d exited -- no exit reason available -- (signal %d, exit %d)\n",
  		    proc_getpid(p), WTERMSIG(rv), WEXITSTATUS(rv));
+diff --git a/bsd/kern/kern_time.c b/bsd/kern/kern_time.c
+index 8ef83ae..95d2ea3 100644
+--- a/bsd/kern/kern_time.c
++++ b/bsd/kern/kern_time.c
+@@ -92,6 +92,10 @@
+ #include <sys/time.h>
+ #include <kern/remote_time.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <pexpert/pexpert.h>
++#endif
++
+ #define HZ      100     /* XXX */
+ 
+ /* simple lock used to access timezone, tz structure */
+@@ -124,14 +128,25 @@ gettimeofday(
+ 	clock_sec_t secs;
+ 	clock_usec_t usecs;
+ 	uint64_t mach_time;
++	bool legacy_timeofday = false;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	int ios_init = 0;
++	legacy_timeofday = !IS_64BIT_PROCESS(p) && proc_getpid(p) == 1 &&
++	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++#endif
++	user_addr_t absolute_time = legacy_timeofday ? USER_ADDR_NULL : uap->mach_absolute_time;
+ 
+-	if (uap->tp || uap->mach_absolute_time) {
++	if (uap->tp || absolute_time) {
+ 		clock_gettimeofday_and_absolute_time(&secs, &usecs, &mach_time);
+ 	}
+ 
+ 	if (uap->tp) {
+ 		/* Casting secs through a uint32_t to match arm64 commpage */
+-		if (IS_64BIT_PROCESS(p)) {
++		if (legacy_timeofday) {
++			/* The iOS 6 ARM stub stores r0/r1 into its timeval. */
++			retval[0] = (int32_t)(uint32_t)secs;
++			retval[1] = (int32_t)usecs;
++		} else if (IS_64BIT_PROCESS(p)) {
+ 			struct user64_timeval user_atv = {};
+ 			user_atv.tv_sec = (uint32_t)secs;
+ 			user_atv.tv_usec = usecs;
+@@ -155,8 +170,8 @@ gettimeofday(
+ 		error = copyout((caddr_t)&ltz, CAST_USER_ADDR_T(uap->tzp), sizeof(tz));
+ 	}
+ 
+-	if (error == 0 && uap->mach_absolute_time) {
+-		error = copyout(&mach_time, uap->mach_absolute_time, sizeof(mach_time));
++	if (error == 0 && absolute_time) {
++		error = copyout(&mach_time, absolute_time, sizeof(mach_time));
+ 	}
+ 
+ 	return error;
 diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
 index 1756185..2294540 100644
 --- a/bsd/kern/mach_loader.c
