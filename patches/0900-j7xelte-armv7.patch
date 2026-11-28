@@ -255,7 +255,7 @@ index 13b08b5..8948aac 100644
  
  out:
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index bf21e22..088fe70 100644
+index bf21e22..b9facfc 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -381,7 +381,7 @@ SYSCTL_INT(_kern, OID_AUTO, sugid_scripts, CTLFLAG_RW | CTLFLAG_LOCKED, &sugid_s
@@ -295,7 +295,97 @@ index bf21e22..088fe70 100644
  		error = task_set_dyld_info(task, load_result.all_image_info_addr,
  		    load_result.all_image_info_size);
  		if (error) {
-@@ -4568,7 +4582,7 @@ bad:
+@@ -3486,6 +3500,10 @@ spawn_posix_cred_adopt(proc_t p,
+  *		Handle posix_spawnattr_t
+  *		Handle posix_spawn_file_actions_t
+  */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++bool j7_armv7_launchd_child(void);
++#endif
++
+ int
+ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ {
+@@ -3513,6 +3531,12 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 
+ 	struct exec_port_actions port_actions = { };
+ 	vm_size_t px_sa_offset = offsetof(struct _posix_spawnattr, psa_ports);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	int ios_init = 0;
++	const bool legacy_armv7_spawn = !is_64 &&
++	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
++	    (proc_pid(ap) == 1 || j7_armv7_launchd_child());
++#endif
+ 	task_t old_task = current_task();
+ 	task_t new_task = NULL;
+ 	boolean_t should_release_proc_ref = FALSE;
+@@ -3565,9 +3589,20 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 		if (is_64) {
+ 			error = copyin(uap->adesc, &px_args, sizeof(px_args));
+ 		} else {
+-			struct user32__posix_spawn_args_desc px_args32;
+-
+-			error = copyin(uap->adesc, &px_args32, sizeof(px_args32));
++			struct user32__posix_spawn_args_desc px_args32 = {};
++			size_t descriptor_size = sizeof(px_args32);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++			if (legacy_armv7_spawn) {
++				descriptor_size = offsetof(struct user32__posix_spawn_args_desc,
++				    mac_extensions_size);
++				_Static_assert(offsetof(struct user32__posix_spawn_args_desc,
++				    mac_extensions_size) == 24, "iOS 6 spawn descriptor prefix");
++			}
++#endif
++			error = copyin(uap->adesc, &px_args32, descriptor_size);
++			if (error) {
++				goto bad;
++			}
+ 
+ 			/*
+ 			 * Convert arguments descriptor from external 32 bit
+@@ -3601,6 +3636,41 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 			 * This is a bit fragile: <rdar://problem/16427422>
+ 			 */
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++			if (legacy_armv7_spawn) {
++				/* The embedded iOS 6 record puts the 32-bit port pointer before jetsam. */
++				struct {
++					uint8_t common[56];
++					uint32_t ports;
++					uint16_t jetsam_flags;
++					uint16_t padding;
++					int32_t priority;
++					int32_t high_water_mark;
++				} legacy_attr;
++				_Static_assert(sizeof(legacy_attr) == 72, "iOS 6 spawn attributes");
++				_Static_assert(offsetof(struct _posix_spawnattr, psa_reserved) ==
++				    sizeof(legacy_attr.common), "iOS 6 spawn attribute prefix");
++				if (px_args.attr_size != sizeof(legacy_attr)) {
++					error = EINVAL;
++					goto bad;
++				}
++				error = copyin(px_args.attrp, &legacy_attr, sizeof(legacy_attr));
++				if (error) {
++					goto bad;
++				}
++				memcpy(&px_sa, legacy_attr.common, sizeof(legacy_attr.common));
++				px_sa.flags_padding = 0;
++				/* libSystem initializes priority to -100 and the high-water mark to -1. */
++				if (legacy_attr.priority != -100 || legacy_attr.high_water_mark != -1 ||
++				    (legacy_attr.jetsam_flags & POSIX_SPAWN_JETSAM_USE_EFFECTIVE_PRIORITY)) {
++					px_sa.psa_jetsam_flags = POSIX_SPAWN_JETSAM_SET |
++					    (legacy_attr.jetsam_flags & POSIX_SPAWN_JETSAM_USE_EFFECTIVE_PRIORITY);
++					px_sa.psa_priority = legacy_attr.priority;
++					px_sa.psa_memlimit_active = legacy_attr.high_water_mark;
++					px_sa.psa_memlimit_inactive = legacy_attr.high_water_mark;
++				}
++			} else
++#endif
+ 			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
+ 				goto bad;
+ 			}
+@@ -4568,7 +4638,7 @@ bad:
  	 * fire.
  	 */
  	if (error == 0) {
@@ -304,7 +394,7 @@ index bf21e22..088fe70 100644
  
  		/*
  		 * Pay for our earlier safety; deliver the delayed signals from
-@@ -5032,8 +5046,8 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
+@@ -5032,8 +5102,8 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
   *
   * TODO:	Dynamic linker header address on stack is copied via suword()
   */
@@ -315,7 +405,7 @@ index bf21e22..088fe70 100644
  {
  	struct image_params *imgp = NULL;
  	struct vnode_attr *vap = NULL;
-@@ -5160,7 +5174,7 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
+@@ -5160,7 +5230,7 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
  		ipc_task_enable(new_task);
  
  		exec_resettextvp(p, imgp);
@@ -324,7 +414,7 @@ index bf21e22..088fe70 100644
  	}
  
  #if defined(HAS_APPLE_PAC)
-@@ -5338,6 +5352,11 @@ exit_with_error:
+@@ -5338,6 +5408,11 @@ exit_with_error:
  	return error;
  }
  
@@ -336,7 +426,7 @@ index bf21e22..088fe70 100644
  
  /*
   * copyinptr
-@@ -6948,6 +6967,21 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+@@ -6948,6 +7023,21 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
  	 */
  	set_security_token(p);
  
@@ -358,7 +448,7 @@ index bf21e22..088fe70 100644
  	return execve(p, &init_exec_args, retval);
  }
  
-@@ -7446,7 +7480,7 @@ proc_process_signature(proc_t p, os_reason_t *signature_failure_reason)
+@@ -7446,7 +7536,7 @@ proc_process_signature(proc_t p, os_reason_t *signature_failure_reason)
  }
  
  static int
@@ -367,7 +457,7 @@ index bf21e22..088fe70 100644
  {
  	mach_port_t port = IPC_PORT_NULL;
  	kern_return_t kr = KERN_FAILURE;
-@@ -7507,10 +7541,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7507,10 +7597,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  #if XNU_TARGET_OS_OSX
@@ -381,7 +471,7 @@ index bf21e22..088fe70 100644
  			boolean_t no_sandbox_entitled = FALSE;
  #if DEBUG || DEVELOPMENT
  			/*
-@@ -7548,14 +7583,14 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7548,14 +7639,14 @@ process_signature(proc_t p, struct image_params *imgp)
  			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
  			    "boot-arg set to true\n", p->p_name);
  #endif
@@ -398,14 +488,12 @@ index bf21e22..088fe70 100644
  			    p->p_name);
  		}
  	}
-@@ -7921,3 +7956,31 @@ sysctl_libmalloc_experiments SYSCTL_HANDLER_ARGS
+@@ -7921,3 +8012,29 @@ sysctl_libmalloc_experiments SYSCTL_HANDLER_ARGS
  }
  
  EXPERIMENT_FACTOR_PROC(_kern, libmalloc_experiments, CTLTYPE_QUAD | CTLFLAG_RW, 0, 0, &sysctl_libmalloc_experiments, "A", "");
 +
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
-+bool j7_armv7_launchd_child(void);
-+
 +bool
 +j7_armv7_launchd_child(void)
 +{
