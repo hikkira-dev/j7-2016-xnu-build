@@ -255,7 +255,7 @@ index 13b08b5..8948aac 100644
  
  out:
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index bf21e22..ac06d31 100644
+index bf21e22..088fe70 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -381,7 +381,7 @@ SYSCTL_INT(_kern, OID_AUTO, sugid_scripts, CTLFLAG_RW | CTLFLAG_LOCKED, &sugid_s
@@ -398,6 +398,38 @@ index bf21e22..ac06d31 100644
  			    p->p_name);
  		}
  	}
+@@ -7921,3 +7956,31 @@ sysctl_libmalloc_experiments SYSCTL_HANDLER_ARGS
+ }
+ 
+ EXPERIMENT_FACTOR_PROC(_kern, libmalloc_experiments, CTLTYPE_QUAD | CTLFLAG_RW, 0, 0, &sysctl_libmalloc_experiments, "A", "");
++
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++bool j7_armv7_launchd_child(void);
++
++bool
++j7_armv7_launchd_child(void)
++{
++	if (proc_selfppid() != 1) {
++		return false;
++	}
++
++	proc_t parent = proc_find(1);
++	if (parent == NULL) {
++		return false;
++	}
++	vnode_t parent_image = proc_getexecutablevnode(parent);
++	vnode_t own_image = proc_getexecutablevnode(current_proc());
++	bool same_image = own_image != NULLVP && own_image == parent_image;
++	if (own_image != NULLVP) {
++		vnode_put(own_image);
++	}
++	if (parent_image != NULLVP) {
++		vnode_put(parent_image);
++	}
++	proc_rele(parent);
++	return same_image;
++}
++#endif
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index a29409d..b7f9e92 100644
 --- a/bsd/kern/kern_exit.c
@@ -1154,7 +1186,7 @@ index 87fb8a8..facfc6b 100644
  #if MACH_ASSERT
  	kern_allocation_name_t
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..0c5e4cd 100644
+index 9771464..4bed9dd 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -73,6 +73,8 @@
@@ -1166,51 +1198,18 @@ index 9771464..0c5e4cd 100644
  #include <mach/message.h>
  #include <mach/mig_errors.h>
  #include <mach/mach_traps.h>
-@@ -113,6 +115,10 @@
- #include <sys/kdebug.h>
- #include <sys/proc_ro.h>
- #include <sys/codesign.h>
-+#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
-+#include <sys/proc.h>
-+#include <sys/vnode.h>
-+#endif
+@@ -116,6 +118,10 @@
  
  #include <libkern/coreanalytics/coreanalytics.h>
  
-@@ -674,6 +680,32 @@ mach_msg_legacy_allowed(mach_msg_user_header_t *header)
- 	}
- }
- 
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
-+static bool
-+armv7_launchd_child(void)
-+{
-+	if (proc_selfppid() != 1) {
-+		return false;
-+	}
-+
-+	proc_t parent = proc_find(1);
-+	if (parent == NULL) {
-+		return false;
-+	}
-+	vnode_t parent_image = proc_getexecutablevnode(parent);
-+	vnode_t own_image = proc_getexecutablevnode(current_proc());
-+	bool same_image = own_image != NULLVP && own_image == parent_image;
-+	if (own_image != NULLVP) {
-+		vnode_put(own_image);
-+	}
-+	if (parent_image != NULLVP) {
-+		vnode_put(parent_image);
-+	}
-+	proc_rele(parent);
-+	return same_image;
-+}
++extern bool j7_armv7_launchd_child(void);
 +#endif
 +
- /*
-  *  Routine:    mach_msg_copyin_user_header
-  *  Purpose:
-@@ -691,7 +723,8 @@ mach_msg_copyin_user_header(
+ #ifndef offsetof
+ #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
+ #endif /* offsetof */
+@@ -691,7 +697,8 @@ mach_msg_copyin_user_header(
  	mach_vm_address_t       msg_addr,
  	mach_msg_size_t         msg_size,
  	mach_msg_user_header_t  *header,
@@ -1220,7 +1219,7 @@ index 9771464..0c5e4cd 100644
  {
  	mach_msg_size_t         len_copied;
  	mach_msg_size_t         descriptors;
-@@ -733,7 +766,75 @@ mach_msg_copyin_user_header(
+@@ -733,7 +740,75 @@ mach_msg_copyin_user_header(
  		/* desc count bound check in mach_msg_trap_send() */
  	}
  
@@ -1288,7 +1287,7 @@ index 9771464..0c5e4cd 100644
 +	    !task_has_64Bit_addr(task) &&
 +	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
 +	    (task_pid(task) == 1 ||
-+	    (user_base.header.msgh_id == 3409 && armv7_launchd_child()));
++	    (user_base.header.msgh_id == 3409 && j7_armv7_launchd_child()));
 +#endif
 +	if (translate_init_request) {
 +		/* Apply mach_msg2's kernel-object destination check on copyin. */
@@ -1297,7 +1296,7 @@ index 9771464..0c5e4cd 100644
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
  		/*
  		 * this should be MACH_SEND_INVALID_OPTIONS,
-@@ -985,11 +1086,12 @@ mach_msg_overwrite_trap(
+@@ -985,11 +1060,12 @@ mach_msg_overwrite_trap(
  	 */
  	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
  	option32 &= ~MACH_SEND_FILTER_NONFATAL;
@@ -1311,7 +1310,7 @@ index 9771464..0c5e4cd 100644
  		if (mr != MACH_MSG_SUCCESS) {
  			return mr;
  		}
-@@ -997,7 +1099,7 @@ mach_msg_overwrite_trap(
+@@ -997,7 +1073,7 @@ mach_msg_overwrite_trap(
  
  	if (option32 & MACH_SEND_MSG) {
  		/* send_size is bound checked */
@@ -1320,7 +1319,7 @@ index 9771464..0c5e4cd 100644
  		    msg_timeout, priority, filter_nonfatal,
  		    user_header, send_size, 0, desc_count);
  	}
-@@ -1029,6 +1131,12 @@ mach_msg_overwrite_trap(
+@@ -1029,6 +1105,12 @@ mach_msg_overwrite_trap(
  	}
  
  end:
