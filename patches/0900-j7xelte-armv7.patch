@@ -1027,7 +1027,7 @@ index 87fb8a8..d29b110 100644
  
  		/* Counting perhaps better in the handler, but this is how it's been done */
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..efd2dd6 100644
+index 9771464..990eb6c 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -73,6 +73,8 @@
@@ -1049,7 +1049,7 @@ index 9771464..efd2dd6 100644
  {
  	mach_msg_size_t         len_copied;
  	mach_msg_size_t         descriptors;
-@@ -733,7 +736,38 @@ mach_msg_copyin_user_header(
+@@ -733,7 +736,41 @@ mach_msg_copyin_user_header(
  		/* desc count bound check in mach_msg_trap_send() */
  	}
  
@@ -1070,6 +1070,9 @@ index 9771464..efd2dd6 100644
 +	case 206: /* host_get_clock_service */
 +		known_query = msg_size == request_prefix + sizeof(int32_t);
 +		break;
++	case 3418: /* semaphore_create */
++		known_query = msg_size == request_prefix + 2 * sizeof(int32_t);
++		break;
 +	case 3616: /* thread_policy, with up to five inline policy words */
 +		known_query = msg_size >= thread_policy_min_size &&
 +		    msg_size <= thread_policy_min_size + 5 * sizeof(int32_t);
@@ -1089,7 +1092,7 @@ index 9771464..efd2dd6 100644
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
  		/*
  		 * this should be MACH_SEND_INVALID_OPTIONS,
-@@ -985,11 +1019,12 @@ mach_msg_overwrite_trap(
+@@ -985,11 +1022,12 @@ mach_msg_overwrite_trap(
  	 */
  	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
  	option32 &= ~MACH_SEND_FILTER_NONFATAL;
@@ -1103,7 +1106,7 @@ index 9771464..efd2dd6 100644
  		if (mr != MACH_MSG_SUCCESS) {
  			return mr;
  		}
-@@ -997,7 +1032,7 @@ mach_msg_overwrite_trap(
+@@ -997,7 +1035,7 @@ mach_msg_overwrite_trap(
  
  	if (option32 & MACH_SEND_MSG) {
  		/* send_size is bound checked */
@@ -1112,7 +1115,7 @@ index 9771464..efd2dd6 100644
  		    msg_timeout, priority, filter_nonfatal,
  		    user_header, send_size, 0, desc_count);
  	}
-@@ -1029,6 +1064,12 @@ mach_msg_overwrite_trap(
+@@ -1029,6 +1067,12 @@ mach_msg_overwrite_trap(
  	}
  
  end:
