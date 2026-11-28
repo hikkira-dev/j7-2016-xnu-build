@@ -1186,7 +1186,7 @@ index 87fb8a8..facfc6b 100644
  #if MACH_ASSERT
  	kern_allocation_name_t
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..5e52a3a 100644
+index 9771464..a570daf 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -73,6 +73,8 @@
@@ -1219,18 +1219,19 @@ index 9771464..5e52a3a 100644
  {
  	mach_msg_size_t         len_copied;
  	mach_msg_size_t         descriptors;
-@@ -733,7 +740,79 @@ mach_msg_copyin_user_header(
+@@ -733,7 +740,87 @@ mach_msg_copyin_user_header(
  		/* desc count bound check in mach_msg_trap_send() */
  	}
  
 -	if (!mach_msg_legacy_allowed(&user_base.header)) {
-+	bool translate_init_request = false;
++	mach_msg_option64_t init_destination = 0;
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
 +	/* Match the MIG requests sent by the original iOS 6 stubs. */
 +	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
 +	const mach_msg_size_t thread_policy_min_size = request_prefix + 3 * sizeof(int32_t);
 +	mach_msg_bits_t request_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
 +	bool known_request = false;
++	mach_msg_option64_t destination = MACH64_SEND_KOBJECT_CALL;
 +	switch (user_base.header.msgh_id) {
 +	case 3213: /* mach_port_request_notification */
 +		request_bits |= MACH_MSGH_BITS_COMPLEX;
@@ -1275,6 +1276,10 @@ index 9771464..5e52a3a 100644
 +	case 3418: /* semaphore_create */
 +		known_request = msg_size == request_prefix + 2 * sizeof(int32_t);
 +		break;
++	case 137000: /* launchd userspace MIG request with one inline argument */
++		known_request = msg_size == request_prefix + sizeof(int32_t);
++		destination = MACH64_SEND_MQ_CALL;
++		break;
 +	case 3616: /* thread_policy, with up to five inline policy words */
 +		known_request = msg_size >= thread_policy_min_size &&
 +		    msg_size <= thread_policy_min_size + 5 * sizeof(int32_t);
@@ -1283,24 +1288,27 @@ index 9771464..5e52a3a 100644
 +	const mach_msg_id_t request_id = user_base.header.msgh_id;
 +	const bool launchd_child_request = request_id == 3409 || /* task_get_special_port */
 +	    request_id == 206 || /* host_get_clock_service */
-+	    request_id == 1000; /* clock_get_time */
++	    request_id == 1000 || /* clock_get_time */
++	    request_id == 3418; /* semaphore_create */
 +	int ios_init = 0;
 +	task_t task = current_task();
-+	translate_init_request = known_request &&
++	if (known_request &&
 +	    user_base.header.msgh_bits == request_bits &&
 +	    !task_has_64Bit_addr(task) &&
 +	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
 +	    (task_pid(task) == 1 ||
-+	    (launchd_child_request && j7_armv7_launchd_child()));
++	    (launchd_child_request && j7_armv7_launchd_child()))) {
++		init_destination = destination;
++	}
 +#endif
-+	if (translate_init_request) {
-+		/* Apply mach_msg2's kernel-object destination check on copyin. */
-+		*send_options |= MACH64_MACH_MSG2 | MACH64_SEND_KOBJECT_CALL;
++	if (init_destination != 0) {
++		/* Apply mach_msg2's destination check for the expected port type. */
++		*send_options |= MACH64_MACH_MSG2 | init_destination;
 +	} else if (!mach_msg_legacy_allowed(&user_base.header)) {
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
  		/*
  		 * this should be MACH_SEND_INVALID_OPTIONS,
-@@ -985,11 +1064,12 @@ mach_msg_overwrite_trap(
+@@ -985,11 +1072,12 @@ mach_msg_overwrite_trap(
  	 */
  	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
  	option32 &= ~MACH_SEND_FILTER_NONFATAL;
@@ -1314,7 +1322,7 @@ index 9771464..5e52a3a 100644
  		if (mr != MACH_MSG_SUCCESS) {
  			return mr;
  		}
-@@ -997,7 +1077,7 @@ mach_msg_overwrite_trap(
+@@ -997,7 +1085,7 @@ mach_msg_overwrite_trap(
  
  	if (option32 & MACH_SEND_MSG) {
  		/* send_size is bound checked */
@@ -1323,7 +1331,7 @@ index 9771464..5e52a3a 100644
  		    msg_timeout, priority, filter_nonfatal,
  		    user_header, send_size, 0, desc_count);
  	}
-@@ -1029,6 +1109,12 @@ mach_msg_overwrite_trap(
+@@ -1029,6 +1117,12 @@ mach_msg_overwrite_trap(
  	}
  
  end:
