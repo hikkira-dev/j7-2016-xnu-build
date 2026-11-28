@@ -1,0 +1,50 @@
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+index 3889397..20924cf 100644
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -268,6 +268,15 @@ ipc_task_init(
+ 	}
+ }
+ 
++static bool
++j7_ios6_compat_task(task_t task)
++{
++	int ios_init = 0;
++
++	return !task_has_64Bit_addr(task) &&
++	       PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++}
++
+ /*
+  *	Routine:	ipc_task_set_immovable_pinned
+  *	Purpose:
+@@ -282,6 +291,10 @@ void
+ ipc_task_set_immovable_pinned(
+ 	task_t            task)
+ {
++	if (j7_ios6_compat_task(task)) {
++		return;
++	}
++
+ 	ipc_port_t kport = task->itk_task_ports[TASK_FLAVOR_CONTROL];
+ 	ipc_port_t new_pport;
+ 
+@@ -772,7 +785,8 @@ ipc_thread_init(
+ 	ipc_port_t      pport;
+ 	ipc_kobject_alloc_options_t alloc_options = IPC_KOBJECT_ALLOC_NONE;
+ 
+-	if (task_is_immovable(task) && !(options & IPC_THREAD_INIT_MAINTHREAD)) {
++	if (task_is_immovable(task) && !(options & IPC_THREAD_INIT_MAINTHREAD) &&
++	    !j7_ios6_compat_task(task)) {
+ 		/*
+ 		 * pthreads and raw threads both have immovable port upon creation.
+ 		 * pthreads are subsequently pinned via ipc_port_copyout_send_pinned() whereas
+@@ -833,7 +847,7 @@ ipc_main_thread_set_immovable_pinned(thread_t thread)
+ 	 * Main thread port is immovable/pinned depending on whether owner task has
+ 	 * immovable/pinned task control port. task_control_port_options is now set.
+ 	 */
+-	if (task_is_immovable(task)) {
++	if (task_is_immovable(task) && !j7_ios6_compat_task(task)) {
+ 		ipc_kobject_alloc_options_t options = IPC_KOBJECT_ALLOC_IMMOVABLE_SEND;
+ 
+ 		if (task_is_pinned(task)) {

@@ -34,7 +34,7 @@ jobs:
           git -C dxb fetch -q --depth 1 https://github.com/blacktop/darwin-xnu-build "$DXB_SHA"
           git -C dxb checkout -q FETCH_HEAD
           cp donor/xnu/patches/*.patch donor/xnu/patches/*.sh dxb/patches/
-          cp patches/0900-j7xelte-armv7.patch dxb/patches/
+          cp patches/0900-j7xelte-armv7.patch patches/0910-j7-ios6-movable-control-ports.patch dxb/patches/
 
           python3 - dxb/build.sh <<'PY'
           import sys
@@ -79,6 +79,7 @@ jobs:
       - name: Verify patch and collect kernel
         run: |
           set -eu
+          git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/patches/0910-j7-ios6-movable-control-ports.patch"
           git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/patches/0900-j7xelte-armv7.patch"
           kernel=dxb/fakeroot/System/Library/Kernels/kernel.development.a5xelte
           test -s "$kernel"
