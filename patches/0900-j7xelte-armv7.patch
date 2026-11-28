@@ -1107,6 +1107,42 @@ index 9771464..b5a3283 100644
  	/* unblock call is idempotent */
  	ipc_port_thread_group_unblocked();
  	return mr;
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+index 7c4c6e2..3889397 100644
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -73,6 +73,10 @@
+ #include <mach/kern_return.h>
+ #include <mach/mach_param.h>
+ #include <mach/task_special_ports.h>
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <kern/task.h>
++#include <pexpert/pexpert.h>
++#endif
+ #include <mach/thread_special_ports.h>
+ #include <mach/thread_status.h>
+ #include <mach/exception_types.h>
+@@ -1418,9 +1422,18 @@ mach_reply_port(
+ 	ipc_port_t port;
+ 	mach_port_name_t name;
+ 	kern_return_t kr;
++	task_t task = current_task();
++	ipc_port_init_flags_t flags = IPC_PORT_INIT_MESSAGE_QUEUE;
+ 
+-	kr = ipc_port_alloc(current_task()->itk_space, IPC_PORT_INIT_MESSAGE_QUEUE,
+-	    &name, &port);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	int ios_init = 0;
++	if (task_pid(task) == 1 && !task_has_64Bit_addr(task) &&
++	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++		/* Old MIG allocates its reply port through this trap. */
++		flags |= IPC_PORT_INIT_REPLY;
++	}
++#endif
++	kr = ipc_port_alloc(task->itk_space, flags, &name, &port);
+ 	if (kr == KERN_SUCCESS) {
+ 		ip_mq_unlock(port);
+ 	} else {
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 index 264b359..7b2ab27 100644
 --- a/osfmk/vm/vm_shared_region.c
