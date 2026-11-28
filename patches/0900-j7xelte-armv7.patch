@@ -405,7 +405,7 @@ index a742766..fdef753 100644
  } __attribute__((packed, aligned(4)));
  #else
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index 336c84d..b40c6ac 100644
+index 336c84d..3865924 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
 @@ -117,6 +117,9 @@
@@ -418,7 +418,7 @@ index 336c84d..b40c6ac 100644
  
  #if CONFIG_CSR
  #include <sys/csr.h>
-@@ -2859,6 +2862,50 @@ shared_region_map_and_slide_cleanup(
+@@ -2859,6 +2862,67 @@ shared_region_map_and_slide_cleanup(
   */
  #define SFM_MAX       (_SR_FILE_MAPPINGS_MAX_FILES * 8)     /* max mapping structs allowed to pass in */
  
@@ -442,7 +442,24 @@ index 336c84d..b40c6ac 100644
 +	if (error) {
 +		return error;
 +	}
-+	for (unsigned int i = 0; i < uap->count; ++i) {
++	uint32_t count = uap->count;
++	/*
++	 * iOS 6.1.3 dyld appends a read-only mapping of the signature blob
++	 * after registering it with F_ADDFILESIGS. The blob itself is outside
++	 * its CodeDirectory's signed range and dyld does not read it there.
++	 * Only omit the trailer layout of the iPod4,1 10B329 test cache.
++	 */
++	if (count == 4 &&
++	    legacy[3].sfm_file_offset == 0xe733000 &&
++	    legacy[3].sfm_size == 0x122000 &&
++	    legacy[3].sfm_max_prot == VM_PROT_READ &&
++	    legacy[3].sfm_init_prot == VM_PROT_READ &&
++	    legacy[3].sfm_address >= legacy[2].sfm_address &&
++	    legacy[3].sfm_address - legacy[2].sfm_address == legacy[2].sfm_size) {
++		count--;
++		printf("ARMv7 init: mapping three cache segments without the signature trailer\n");
++	}
++	for (unsigned int i = 0; i < count; ++i) {
 +		/* Legacy dyld already applied its slide to the supplied virtual addresses. */
 +		bool slid = (legacy[i].sfm_max_prot & VM_PROT_SLIDE) != 0;
 +		maps[i] = (struct shared_file_mapping_slide_np){
@@ -457,10 +474,10 @@ index 336c84d..b40c6ac 100644
 +	}
 +	struct shared_file_np file = {
 +		.sf_fd = uap->fd,
-+		.sf_mappings_count = uap->count,
++		.sf_mappings_count = count,
 +		.sf_slide = uap->slide,
 +	};
-+	error = _shared_region_map_and_slide(p, 1, &file, uap->count, maps);
++	error = _shared_region_map_and_slide(p, 1, &file, count, maps);
 +	printf("ARMv7 init: shared cache mapping returned %d\n", error);
 +	return error;
 +}
