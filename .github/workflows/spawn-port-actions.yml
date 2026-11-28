@@ -1,0 +1,18 @@
+name: Check spawn port actions
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the ports in a freshly spawned process
+        run: |
+          set -eu
+          clang -std=c11 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE tests/spawn-port-actions.c -o "$RUNNER_TEMP/spawn-port-actions"
+          "$RUNNER_TEMP/spawn-port-actions"
