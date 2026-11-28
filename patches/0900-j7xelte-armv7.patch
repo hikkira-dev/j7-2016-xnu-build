@@ -486,6 +486,24 @@ index 336c84d..3865924 100644
  /*
   * This is the new interface for setting up shared region mappings.
   *
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 195967c..06b513c 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -423,6 +423,13 @@ arm_init(
+ 
+ 		/* 32-bit apps always see 16KB page size */
+ 		page_shift_user32 = PAGE_MAX_SHIFT;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT && ARM_PGSHIFT == 12
++		/* Original iOS ARMv7 shared cache maps at 4K granularity. */
++		int ios_init = 0;
++		if (PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++			page_shift_user32 = ARM_PGSHIFT;
++		}
++#endif
+ #ifdef  APPLETYPHOON
+ 		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
+ 			if ((cpus_defeatures & 0xF) != 0) {
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
 index ee9f8de..e0519d9 100644
 --- a/osfmk/arm/commpage/commpage.c
