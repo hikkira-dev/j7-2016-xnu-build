@@ -1154,7 +1154,7 @@ index 87fb8a8..facfc6b 100644
  #if MACH_ASSERT
  	kern_allocation_name_t
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..9c38d2c 100644
+index 9771464..0c5e4cd 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -73,6 +73,8 @@
@@ -1190,7 +1190,7 @@ index 9771464..9c38d2c 100644
 +	}
 +
 +	proc_t parent = proc_find(1);
-+	if (parent == PROC_NULL) {
++	if (parent == NULL) {
 +		return false;
 +	}
 +	vnode_t parent_image = proc_getexecutablevnode(parent);
