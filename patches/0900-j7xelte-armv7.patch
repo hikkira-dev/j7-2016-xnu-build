@@ -368,6 +368,51 @@ index bf21e22..ac06d31 100644
  			    p->p_name);
  		}
  	}
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index a29409d..3d28128 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -131,6 +131,10 @@
+ #include <kern/policy_internal.h>
+ #include <kern/exc_guard.h>
+ #include <kern/backtrace.h>
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <arm/thread.h>
++#include <vm/vm_shared_region.h>
++#endif
+ 
+ #include <vm/vm_protos.h>
+ #include <os/log.h>
+@@ -1791,6 +1795,29 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 
+ 	char *exit_reason_desc = exit_reason_get_string_desc(p->p_exit_reason);
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (p == initproc && p == current_proc()) {
++		arm_saved_state_t *state = find_user_regs(current_thread());
++		if (state != NULL && is_saved_state32(state)) {
++			arm_saved_state32_t *regs = saved_state32(state);
++			uint64_t slide = 0;
++			vm_shared_region_t region = vm_shared_region_get(current_task());
++			if (region != NULL) {
++				slide = region->sr_slide;
++				vm_shared_region_deallocate(region);
++			}
++			printf("ARMv7 PID1 exit: pc=%08x lr=%08x sp=%08x fp=%08x cpsr=%08x slide=%llx\n",
++			    regs->pc, regs->lr, regs->sp, regs->r[7], regs->cpsr, (unsigned long long)slide);
++			uintptr_t frames[4] = {};
++			struct backtrace_user_info info = BTUINFO_INIT;
++			unsigned int count = backtrace_user(frames, 4, NULL, &info);
++			printf("ARMv7 PID1 frames (%u, err=%d): %lx %lx %lx %lx\n", count, info.btui_error,
++			    (unsigned long)frames[0], (unsigned long)frames[1],
++			    (unsigned long)frames[2], (unsigned long)frames[3]);
++		}
++	}
++#endif
++
+ 	if (p->p_exit_reason == OS_REASON_NULL) {
+ 		printf("pid %d exited -- no exit reason available -- (signal %d, exit %d)\n",
+ 		    proc_getpid(p), WTERMSIG(rv), WEXITSTATUS(rv));
 diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
 index 1756185..2294540 100644
 --- a/bsd/kern/mach_loader.c
@@ -989,7 +1034,7 @@ index 87fb8a8..d29b110 100644
  
  		/* Counting perhaps better in the handler, but this is how it's been done */
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..7135e36 100644
+index 9771464..b5a3283 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -73,6 +73,8 @@
@@ -1057,6 +1102,18 @@ index 9771464..7135e36 100644
  		    msg_timeout, priority, filter_nonfatal,
  		    user_header, send_size, 0, desc_count);
  	}
+@@ -1029,6 +1047,11 @@ mach_msg_overwrite_trap(
+ 	}
+ 
+ end:
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (send_options & MACH64_MACH_MSG2) {
++		printf("ARMv7 PID1 task_get_special_port IPC: %x\n", (unsigned int)mr);
++	}
++#endif
+ 	/* unblock call is idempotent */
+ 	ipc_port_thread_group_unblocked();
+ 	return mr;
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 index 264b359..7b2ab27 100644
 --- a/osfmk/vm/vm_shared_region.c
