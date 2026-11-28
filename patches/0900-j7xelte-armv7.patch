@@ -909,14 +909,16 @@ index be1b12e..ac8145a 100644
  	PUSH_FRAME
  	bl		EXT(ast_taken_user)							// Handle all ASTs, may return via continuation
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 87fb8a8..d29b110 100644
+index 87fb8a8..0fa0dfe 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -90,6 +90,11 @@
+@@ -90,6 +90,13 @@
  #error Should only be compiling for arm64.
  #endif
  
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <vm/vm_map.h>
++
 +/* BSD KPI. Keep BSD type definitions out of the Mach exception handler. */
 +extern int proc_selfpid(void);
 +#endif
@@ -924,7 +926,7 @@ index 87fb8a8..d29b110 100644
  #define TEST_CONTEXT32_SANITY(context) \
  	(context->ss.ash.flavor == ARM_SAVED_STATE32 && context->ss.ash.count == ARM_SAVED_STATE32_COUNT && \
  	 context->ns.nsh.flavor == ARM_NEON_SAVED_STATE32 && context->ns.nsh.count == ARM_NEON_SAVED_STATE32_COUNT)
-@@ -645,10 +650,13 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+@@ -645,10 +652,13 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
  		    esr, VM_KERNEL_ADDRHIDE(far), VM_KERNEL_UNSLIDE(get_saved_state_pc(state)), 0, 0);
  	}
  
@@ -941,7 +943,7 @@ index 87fb8a8..d29b110 100644
  		 */
  		if (is_user) {
  			panic("Exception on 2-byte instruction, "
-@@ -694,6 +702,14 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+@@ -694,6 +704,14 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
  	}
  
  	switch (class) {
@@ -956,7 +958,7 @@ index 87fb8a8..d29b110 100644
  	case ESR_EC_SVC_64:
  		if (!is_saved_state64(state) || !is_user) {
  			panic("Invalid SVC_64 context");
-@@ -956,6 +972,21 @@ handle_uncategorized(arm_saved_state_t *state)
+@@ -956,6 +974,21 @@ handle_uncategorized(arm_saved_state_t *state)
  	 * Check for GDB breakpoint via illegal opcode.
  	 */
  	if (IS_ARM_GDB_TRAP(instr)) {
@@ -978,7 +980,7 @@ index 87fb8a8..d29b110 100644
  		exception = EXC_BREAKPOINT;
  		codes[0] = EXC_ARM_BREAKPOINT;
  		codes[1] = instr;
-@@ -1476,6 +1507,15 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+@@ -1476,6 +1509,40 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
  	}
  
  	codes[1] = fault_addr;
@@ -989,12 +991,37 @@ index 87fb8a8..d29b110 100644
 +		    (uint32_t)get_saved_state_sp(state));
 +		printf("ARMv7 init fault: ESR=%08x CPSR=%08x result=%lld\n",
 +		    esr, get_saved_state_cpsr(state), (long long)codes[0]);
++		if (is_vm_fault(fault_code) && (fault_type & VM_PROT_WRITE) &&
++		    fault_addr == get_saved_state_sp(state)) {
++			vm_map_t map = thread->map;
++			vm_map_address_t next_page = vm_map_trunc_page(fault_addr,
++			    vm_map_page_mask(map)) + vm_map_page_size(map);
++			vm_map_address_t addresses[] = { fault_addr, next_page };
++			for (unsigned int i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
++				vm_map_entry_t entry;
++				vm_map_address_t start = 0, end = 0;
++				vm_prot_t protection = VM_PROT_NONE, max_protection = VM_PROT_NONE;
++
++				vm_map_lock_read(map);
++				bool found = vm_map_lookup_entry_allow_pgz(map, addresses[i], &entry);
++				if (found) {
++					start = entry->vme_start;
++					end = entry->vme_end;
++					protection = entry->protection;
++					max_protection = entry->max_protection;
++				}
++				vm_map_unlock_read(map);
++				printf("ARMv7 stack: %08x found=%d %08x-%08x prot=%x/%x\n",
++				    (uint32_t)addresses[i], found, (uint32_t)start, (uint32_t)end,
++				    (unsigned int)protection, (unsigned int)max_protection);
++			}
++		}
 +	}
 +#endif
  #if __has_feature(ptrauth_calls)
  	bool is_data_abort = (ESR_EC(esr) == ESR_EC_DABORT_EL0);
  	if (user_fault_addr_matches_pac_error_code(fault_addr, is_data_abort)) {
-@@ -1663,11 +1703,27 @@ handle_svc(arm_saved_state_t *state)
+@@ -1663,11 +1730,27 @@ handle_svc(arm_saved_state_t *state)
  	if (trap_no < 0) {
  		switch (trap_no) {
  		case MACH_ARM_TRAP_ABSTIME:
