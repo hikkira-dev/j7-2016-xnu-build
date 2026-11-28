@@ -60,15 +60,10 @@ int main(int argc, char **argv)
 
     mach_port_t self = mach_task_self();
     mach_port_t queue = MACH_PORT_NULL;
-    kern_return_t result = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &queue);
+    mach_port_options_t queue_options = { .flags = MPO_INSERT_SEND_RIGHT };
+    kern_return_t result = mach_port_construct(self, &queue_options, 0, &queue);
     if (result != KERN_SUCCESS) {
-        fprintf(stderr, "allocate test queue (%d)\n", result);
-        return 1;
-    }
-    result = mach_port_insert_right(self, queue, queue, MACH_MSG_TYPE_MAKE_SEND);
-    if (result != KERN_SUCCESS) {
-        fprintf(stderr, "insert test queue send right (%d)\n", result);
-        mach_port_destroy(self, queue);
+        fprintf(stderr, "construct test queue (%d)\n", result);
         return 1;
     }
 
@@ -76,7 +71,7 @@ int main(int argc, char **argv)
     int error = posix_spawnattr_init(&attributes);
     if (error != 0) {
         fprintf(stderr, "initialize spawn attributes: %s\n", strerror(error));
-        mach_port_destroy(self, queue);
+        mach_port_destruct(self, queue, -1, 0);
         return 1;
     }
 
@@ -94,13 +89,13 @@ int main(int argc, char **argv)
     posix_spawnattr_destroy(&attributes);
     if (error != 0) {
         fprintf(stderr, "spawn test child: %s\n", strerror(error));
-        mach_port_destroy(self, queue);
+        mach_port_destruct(self, queue, -1, 0);
         return 1;
     }
 
     int status;
     pid_t waited = waitpid(child, &status, 0);
-    mach_port_destroy(self, queue);
+    mach_port_destruct(self, queue, -1, 0);
     if (waited != child) {
         perror("wait for test child");
         return 1;
