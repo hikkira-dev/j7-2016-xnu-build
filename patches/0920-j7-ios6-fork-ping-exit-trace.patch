@@ -1,0 +1,63 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b7f9e92..8ef43d9 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1483,6 +1483,20 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	 * Example usage: panic_on_error_exit=launchd,logd,watchdogd
+ 	 */
+ 	if (rv && strnstr(panic_on_eexit_pcomms, p->p_comm, sizeof(panic_on_eexit_pcomms))) {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		int ios_init = 0;
++		if (!task_has_64Bit_addr(task) &&
++		    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++			if (exit_reason != OS_REASON_NULL) {
++				printf("ARMv7 PID%d exit: signal=%d ns=%u code=0x%llx current_pid=%d\n",
++				    proc_getpid(p), WTERMSIG(rv), exit_reason->osr_namespace,
++				    (unsigned long long)exit_reason->osr_code, proc_selfpid());
++			} else {
++				printf("ARMv7 PID%d exit: signal=%d no os_reason current_pid=%d\n",
++				    proc_getpid(p), WTERMSIG(rv), proc_selfpid());
++			}
++		}
++#endif
+ 		panic("%s: Process %s with pid %d exited on error with code 0x%x.",
+ 		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
+ 	}
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index 3faec52..650ccb8 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -839,6 +839,18 @@ mach_msg_copyin_user_header(
+ 	    (task_pid(task) == 1 ||
+ 	    (launchd_child_request && j7_armv7_launchd_child()))) {
+ 		init_destination = destination;
++		if (request_id == 507) {
++			if (descriptors != 0) {
++				printf("ARMv7 fork ping reply: id=1fb port descriptor\n");
++			} else {
++				kern_return_t retcode;
++				if (copyinmsg(msg_addr + request_prefix, (char *)&retcode,
++				    sizeof(retcode)) == 0) {
++					printf("ARMv7 fork ping reply: id=1fb MIG RetCode=%d (0x%x)\n",
++					    retcode, (unsigned int)retcode);
++				}
++			}
++		}
+ 	}
+ #endif
+ 	if (init_destination != 0) {
+@@ -993,6 +1005,14 @@ mach_msg_trap_send(
+ 	}
+ 
+ 	mr = ipc_kmsg_send(kmsg, option64, msg_timeout);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (user_header.msgh_id == 407 &&
++	    (option64 & (MACH64_MACH_MSG2 | MACH64_SEND_MQ_CALL)) ==
++	    (MACH64_MACH_MSG2 | MACH64_SEND_MQ_CALL) &&
++	    !task_has_64Bit_addr(current_task()) && j7_armv7_launchd_child()) {
++		printf("ARMv7 fork ping send: id=197 result=%x\n", (unsigned int)mr);
++	}
++#endif
+ 
+ 	if (mr != MACH_MSG_SUCCESS) {
+ 		/* we still have the kmsg */
