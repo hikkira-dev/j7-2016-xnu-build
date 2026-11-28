@@ -1186,7 +1186,7 @@ index 87fb8a8..facfc6b 100644
  #if MACH_ASSERT
  	kern_allocation_name_t
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..a2e2d55 100644
+index 9771464..3faec52 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -73,6 +73,8 @@
@@ -1332,7 +1332,44 @@ index 9771464..a2e2d55 100644
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
  		/*
  		 * this should be MACH_SEND_INVALID_OPTIONS,
-@@ -985,11 +1096,12 @@ mach_msg_overwrite_trap(
+@@ -847,6 +958,36 @@ mach_msg_trap_send(
+ 	    filter_nonfatal);
+ 
+ 	if (mr != MACH_MSG_SUCCESS) {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		if (mr == MACH_SEND_INVALID_RIGHT && user_header.msgh_id == 407 &&
++		    (option64 & (MACH64_MACH_MSG2 | MACH64_SEND_MQ_CALL)) ==
++		    (MACH64_MACH_MSG2 | MACH64_SEND_MQ_CALL) &&
++		    !task_has_64Bit_addr(current_task()) && j7_armv7_launchd_child() &&
++		    desc_count == 1 &&
++		    msg_send_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t)) {
++			/* Re-read the legacy descriptor for diagnostics only. */
++			mach_msg_user_port_descriptor_t descriptor;
++			if (copyinmsg(msg_addr + sizeof(mach_msg_user_base_t),
++			    (char *)&descriptor, sizeof(descriptor)) == 0) {
++				ipc_port_t port;
++				if (descriptor.type == MACH_MSG_PORT_DESCRIPTOR &&
++				    MACH_PORT_VALID(descriptor.name) &&
++				    ipc_port_translate_send(space, descriptor.name, &port) == KERN_SUCCESS) {
++					bool is_self = port == current_task()->itk_self;
++					bool pinned = ip_is_pinned(port);
++					bool immovable = ip_is_immovable_send(port);
++					ip_mq_unlock(port);
++					printf("ARMv7 fork ping: right=%x disp=%u self=%u pinned=%u immovable=%u\n",
++					    (unsigned int)descriptor.name, (unsigned int)descriptor.disposition,
++					    (unsigned int)is_self, (unsigned int)pinned, (unsigned int)immovable);
++				} else {
++					printf("ARMv7 fork ping: right=%x disp=%u type=%u translation failed\n",
++					    (unsigned int)descriptor.name, (unsigned int)descriptor.disposition,
++					    (unsigned int)descriptor.type);
++				}
++			}
++		}
++#endif
+ 		ipc_kmsg_free(kmsg);
+ 		return mr;
+ 	}
+@@ -985,11 +1126,12 @@ mach_msg_overwrite_trap(
  	 */
  	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
  	option32 &= ~MACH_SEND_FILTER_NONFATAL;
@@ -1346,7 +1383,7 @@ index 9771464..a2e2d55 100644
  		if (mr != MACH_MSG_SUCCESS) {
  			return mr;
  		}
-@@ -997,7 +1109,7 @@ mach_msg_overwrite_trap(
+@@ -997,7 +1139,7 @@ mach_msg_overwrite_trap(
  
  	if (option32 & MACH_SEND_MSG) {
  		/* send_size is bound checked */
@@ -1355,7 +1392,7 @@ index 9771464..a2e2d55 100644
  		    msg_timeout, priority, filter_nonfatal,
  		    user_header, send_size, 0, desc_count);
  	}
-@@ -1029,6 +1141,12 @@ mach_msg_overwrite_trap(
+@@ -1029,6 +1171,12 @@ mach_msg_overwrite_trap(
  	}
  
  end:
