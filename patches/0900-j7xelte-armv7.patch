@@ -164,7 +164,7 @@ index 336b1cc..5b6c64c 100644
  		switch (hostsubtype) {
  		case CPU_SUBTYPE_ARM64_V8:
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 7fd9be1..5c6e01c 100644
+index 7fd9be1..9b95fde 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -124,6 +124,13 @@ unix_syscall(
@@ -181,6 +181,36 @@ index 7fd9be1..5c6e01c 100644
  	uthread->uu_flag |= UT_NOTCANCELPT;
  	uthread->syscall_code = code;
  
+@@ -177,9 +184,29 @@ unix_syscall(
+ 	}
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	int ios_init = 0;
++	bool legacy_pthread = (code == SYS_bsdthread_register || code == SYS_bsdthread_create) &&
++	    is_saved_state32(state) && pid == 1 &&
++	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++	if (legacy_pthread && code == SYS_bsdthread_register) {
++		struct bsdthread_register_args *args = (void *)&uthread->uu_arg[0];
++
++		/* iOS 6 passes a trampoline and concurrency pointer, not a registration buffer and length. */
++		args->stack_addr_hint = USER_ADDR_NULL;
++		args->targetconc_ptr = USER_ADDR_NULL;
++		args->tsd_offset = 0;
++	}
++#endif
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (legacy_pthread) {
++		printf("ARMv7 PID1 pthread: syscall=%u error=%d result=%x\n",
++		    (unsigned int)code, error, (unsigned int)uthread->uu_rval[0]);
++	}
++#endif
+ 
+ #if CONFIG_MACF
+ skip_syscall:
 diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
 index 13b08b5..8948aac 100644
 --- a/bsd/kern/kern_descrip.c
