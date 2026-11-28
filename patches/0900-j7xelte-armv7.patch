@@ -993,7 +993,7 @@ index be1b12e..ac8145a 100644
  	PUSH_FRAME
  	bl		EXT(ast_taken_user)							// Handle all ASTs, may return via continuation
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 87fb8a8..0fa0dfe 100644
+index 87fb8a8..250aa46 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -90,6 +90,13 @@
@@ -1010,6 +1010,15 @@ index 87fb8a8..0fa0dfe 100644
  #define TEST_CONTEXT32_SANITY(context) \
  	(context->ss.ash.flavor == ARM_SAVED_STATE32 && context->ss.ash.count == ARM_SAVED_STATE32_COUNT && \
  	 context->ns.nsh.flavor == ARM_NEON_SAVED_STATE32 && context->ns.nsh.count == ARM_NEON_SAVED_STATE32_COUNT)
+@@ -471,7 +478,7 @@ panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss)
+ 	os_atomic_cmpxchg(&original_faulting_state, NULL, state, seq_cst);
+ 
+ 	// rdar://80659177
+-	// Read SoCD tracepoints up to twice — once the first time we call panic and
++	// Read SoCD tracepoints up to twice вЂ” once the first time we call panic and
+ 	// another time if we encounter a nested panic after that.
+ 	static int twice = 2;
+ 	if (twice > 0) {
 @@ -645,10 +652,13 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
  		    esr, VM_KERNEL_ADDRHIDE(far), VM_KERNEL_UNSLIDE(get_saved_state_pc(state)), 0, 0);
  	}
@@ -1137,6 +1146,22 @@ index 87fb8a8..0fa0dfe 100644
  		}
  
  		/* Counting perhaps better in the handler, but this is how it's been done */
+@@ -2079,8 +2162,13 @@ thread_syscall_return(kern_return_t error)
+ 	thread = current_thread();
+ 	state = get_user_regs(thread);
+ 
+-	assert(is_saved_state64(state));
+-	saved_state64(state)->x[0] = error;
++	/* A Mach trap can complete on a continuation after blocking. */
++	if (is_saved_state32(state)) {
++		saved_state32(state)->r[0] = (uint32_t)error;
++	} else {
++		assert(is_saved_state64(state));
++		saved_state64(state)->x[0] = error;
++	}
+ 
+ #if MACH_ASSERT
+ 	kern_allocation_name_t
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
 index 9771464..393ac5b 100644
 --- a/osfmk/ipc/mach_msg.c
