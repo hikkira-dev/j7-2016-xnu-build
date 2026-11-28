@@ -1,8 +1,31 @@
 diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
-index 3889397..20924cf 100644
+index 3889397..bc11b9a 100644
 --- a/osfmk/kern/ipc_tt.c
 +++ b/osfmk/kern/ipc_tt.c
-@@ -268,6 +268,15 @@ ipc_task_init(
+@@ -73,10 +73,6 @@
+ #include <mach/kern_return.h>
+ #include <mach/mach_param.h>
+ #include <mach/task_special_ports.h>
+-#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+-#include <kern/task.h>
+-#include <pexpert/pexpert.h>
+-#endif
+ #include <mach/thread_special_ports.h>
+ #include <mach/thread_status.h>
+ #include <mach/exception_types.h>
+@@ -93,9 +89,11 @@
+ #include <kern/ipc_kobject.h>
+ #include <kern/ipc_tt.h>
+ #include <kern/kalloc.h>
++#include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/misc_protos.h>
+ #include <kdp/kdp_dyld.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <vm/vm_map.h>
+ #include <vm/vm_pageout.h>
+@@ -268,6 +266,15 @@ ipc_task_init(
  	}
  }
  
@@ -18,18 +41,22 @@ index 3889397..20924cf 100644
  /*
   *	Routine:	ipc_task_set_immovable_pinned
   *	Purpose:
-@@ -282,6 +291,10 @@ void
+@@ -282,6 +289,14 @@ void
  ipc_task_set_immovable_pinned(
  	task_t            task)
  {
 +	if (j7_ios6_compat_task(task)) {
++		/* Keep subsequent self-port copyouts consistent with the movable ports. */
++		task_control_port_options_t options = task_get_control_port_options(task);
++		task_set_control_port_options(task,
++		    options & ~(TASK_CONTROL_PORT_IMMOVABLE | TASK_CONTROL_PORT_PINNED));
 +		return;
 +	}
 +
  	ipc_port_t kport = task->itk_task_ports[TASK_FLAVOR_CONTROL];
  	ipc_port_t new_pport;
  
-@@ -772,7 +785,8 @@ ipc_thread_init(
+@@ -772,7 +787,8 @@ ipc_thread_init(
  	ipc_port_t      pport;
  	ipc_kobject_alloc_options_t alloc_options = IPC_KOBJECT_ALLOC_NONE;
  
@@ -39,7 +66,7 @@ index 3889397..20924cf 100644
  		/*
  		 * pthreads and raw threads both have immovable port upon creation.
  		 * pthreads are subsequently pinned via ipc_port_copyout_send_pinned() whereas
-@@ -833,7 +847,7 @@ ipc_main_thread_set_immovable_pinned(thread_t thread)
+@@ -833,7 +849,7 @@ ipc_main_thread_set_immovable_pinned(thread_t thread)
  	 * Main thread port is immovable/pinned depending on whether owner task has
  	 * immovable/pinned task control port. task_control_port_options is now set.
  	 */

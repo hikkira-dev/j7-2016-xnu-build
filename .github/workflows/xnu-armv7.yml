@@ -79,8 +79,9 @@ jobs:
       - name: Verify patch and collect kernel
         run: |
           set -eu
-          git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/patches/0910-j7-ios6-movable-control-ports.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0910-j7-ios6-movable-control-ports.patch"
           git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/patches/0900-j7xelte-armv7.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0910-j7-ios6-movable-control-ports.patch"
           kernel=dxb/fakeroot/System/Library/Kernels/kernel.development.a5xelte
           test -s "$kernel"
           mkdir -p out
