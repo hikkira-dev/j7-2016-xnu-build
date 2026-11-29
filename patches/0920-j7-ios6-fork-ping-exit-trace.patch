@@ -1,43 +1,35 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 9b95fde..653f6b1 100644
+index 9b95fde..67db120 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -14,6 +14,7 @@
- #include <machine/machine_routines.h>
- #include <arm/thread.h>
- #include <arm64/proc_reg.h>
-+#include <os/atomic_private.h>
- #include <pexpert/pexpert.h>
- 
- #include <sys/kernel.h>
-@@ -44,6 +45,10 @@ extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
+@@ -44,6 +44,10 @@ extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
  extern void
  unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * proc);
  
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
-+extern int j7_pid2_last_bsd_syscall;
++extern void j7_trace_bsd_syscall(proc_t p, unsigned int code);
 +#endif
 +
  static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
  static int      arm_get_u32_syscall_args(uthread_t, arm_saved_state32_t *, const struct sysent *);
  static void     arm_prepare_u32_syscall_return(const struct sysent *, arm_saved_state_t *, uthread_t, int);
-@@ -101,6 +106,11 @@ unix_syscall(
+@@ -101,6 +105,11 @@ unix_syscall(
  	uthread_reset_proc_refcount(uthread);
  
  	code = arm_get_syscall_number(state);
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
-+	if (proc_getpid(proc) == 2 && is_saved_state32(state)) {
-+		os_atomic_store(&j7_pid2_last_bsd_syscall, (int)code, relaxed);
++	if (is_saved_state32(state)) {
++		j7_trace_bsd_syscall(proc, code);
 +	}
 +#endif
  
  #define unix_syscall_kprintf(x...)      /* kprintf("unix_syscall: " x) */
  
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index b9facfc..80f62bf 100644
+index b9facfc..d473183 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -359,6 +359,64 @@ SYSCTL_INT(_security_mac, OID_AUTO, platform_exec_logging, CTLFLAG_RW, &platform
+@@ -359,6 +359,65 @@ SYSCTL_INT(_security_mac, OID_AUTO, platform_exec_logging, CTLFLAG_RW, &platform
  
  static os_log_t peLog = OS_LOG_DEFAULT;
  
@@ -81,10 +73,11 @@ index b9facfc..80f62bf 100644
 +		return;
 +	}
 +	trace->reported = true;
-+	if (reason != OS_REASON_NULL) {
++	if (error != 0 || reason != OS_REASON_NULL) {
 +		printf("ARMv7 exec: pid=%d comm=%s path=%s error=%d op=%s reason_ns=%u reason_code=0x%llx\n",
 +		    trace->pid, trace->comm, trace->path, error, trace->operation,
-+		    reason->osr_namespace, (unsigned long long)reason->osr_code);
++		    reason != OS_REASON_NULL ? reason->osr_namespace : 0u,
++		    reason != OS_REASON_NULL ? (unsigned long long)reason->osr_code : 0ULL);
 +	} else {
 +		printf("ARMv7 exec: pid=%d comm=%s path=%s error=%d op=%s\n",
 +		    trace->pid, trace->comm, trace->path, error, trace->operation);
@@ -102,7 +95,7 @@ index b9facfc..80f62bf 100644
  struct exec_port_actions {
  	uint32_t portwatch_count;
  	uint32_t registered_count;
-@@ -2171,6 +2229,9 @@ cleanup_rosetta_fp:
+@@ -2171,6 +2230,9 @@ cleanup_rosetta_fp:
  	goto done;
  
  badtoolate:
@@ -112,7 +105,7 @@ index b9facfc..80f62bf 100644
  	/* Don't allow child process to execute any instructions */
  	if (!spawn) {
  		{
-@@ -3536,6 +3597,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -3536,6 +3598,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  	const bool legacy_armv7_spawn = !is_64 &&
  	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
  	    (proc_pid(ap) == 1 || j7_armv7_launchd_child());
@@ -120,7 +113,7 @@ index b9facfc..80f62bf 100644
  #endif
  	task_t old_task = current_task();
  	task_t new_task = NULL;
-@@ -3563,6 +3625,9 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -3563,6 +3626,9 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  		goto bad;
  	}
  	imgp = &__spawn_data->imgp;
@@ -130,7 +123,7 @@ index b9facfc..80f62bf 100644
  	vap = &__spawn_data->va;
  	origvap = &__spawn_data->origva;
  
-@@ -4773,10 +4838,20 @@ bad:
+@@ -4773,10 +4839,20 @@ bad:
  	}
  
  	if (exec_failure_reason && !spawn_no_exec) {
@@ -151,7 +144,21 @@ index b9facfc..80f62bf 100644
  	/* Return to both the parent and the child? */
  	if (imgp != NULL && spawn_no_exec) {
  		/*
-@@ -5105,6 +5180,9 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
+@@ -4914,6 +4990,13 @@ proc_exec_switch_task(proc_t old_proc, proc_t new_proc, task_t old_task, task_t
+ 		new_proc->p_return_to_kernel_offset = 0;
+ 		new_proc->p_pthread_wq_quantum_offset = 0;
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		os_atomic_store(&new_proc->p_j7_last_syscall,
++		    os_atomic_load(&old_proc->p_j7_last_syscall, relaxed), relaxed);
++		os_atomic_store(&new_proc->p_j7_last_mach_send,
++		    os_atomic_load(&old_proc->p_j7_last_mach_send, relaxed), relaxed);
++#endif
++
+ 		/* If old_proc is session leader, change the leader to new proc */
+ 		session_replace_leader(old_proc, new_proc);
+ 
+@@ -5105,6 +5188,9 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
  static int
  execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
  {
@@ -161,7 +168,7 @@ index b9facfc..80f62bf 100644
  	struct image_params *imgp = NULL;
  	struct vnode_attr *vap = NULL;
  	struct vnode_attr *origvap = NULL;
-@@ -5132,6 +5210,9 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
+@@ -5132,6 +5218,9 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
  		goto exit_with_error;
  	}
  	imgp = &__execve_data->imgp;
@@ -171,7 +178,7 @@ index b9facfc..80f62bf 100644
  	vap = &__execve_data->va;
  	origvap = &__execve_data->origva;
  
-@@ -5353,6 +5434,13 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
+@@ -5353,6 +5442,13 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
  
  exit_with_error:
  
@@ -185,7 +192,23 @@ index b9facfc..80f62bf 100644
  	/* terminate the new task it if exec failed  */
  	if (new_task != NULL && task_is_exec_copy(new_task)) {
  		task_terminate_internal(new_task);
-@@ -7786,6 +7874,9 @@ done:
+@@ -7601,6 +7697,15 @@ process_signature(proc_t p, struct image_params *imgp, uint32_t exec_platform __
+ 	if (proc_platform(p) == PLATFORM_IOS) {
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+ 		uint32_t requested_platform = psa != NULL ? psa->psa_platform : exec_platform;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		int ios_init = 0;
++		/* The legacy ARMv7 ABI does not carry an explicit exec platform. */
++		if (requested_platform == 0 && (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) == 0 &&
++		    imgp->ip_origcputype == CPU_TYPE_ARM &&
++		    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++			requested_platform = PLATFORM_IOS;
++		}
++#endif
+ 		if (requested_platform == 0) {
+ 			boolean_t no_sandbox_entitled = FALSE;
+ #if DEBUG || DEVELOPMENT
+@@ -7786,6 +7891,9 @@ done:
  		if (!unexpected_failure) {
  			proc_csflags_set(p, CS_KILLED);
  		}
@@ -196,21 +219,55 @@ index b9facfc..80f62bf 100644
  		if (vfexec || spawn) {
  			assert(signature_failure_reason != OS_REASON_NULL);
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index b7f9e92..484314b 100644
+index b7f9e92..c3ce7f6 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1464,6 +1464,51 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+@@ -115,6 +115,7 @@
+ #include <bsm/audit_kevents.h>
+ 
+ #include <mach/mach_types.h>
++#include <mach/message.h>
+ #include <mach/task.h>
+ #include <mach/thread_act.h>
+ 
+@@ -1464,6 +1465,79 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
  	return exit_with_reason(p, rv, retval, thread_can_terminate, perf_notify, jetsam_flags, OS_REASON_NULL);
  }
  
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
-+/* Latest observed calls from any thread of PID 2. */
-+int j7_pid2_last_bsd_syscall = -1;
-+int j7_pid2_last_mach_send = -1;
++static TUNABLE(int, j7_trace_ios_init, "j7iosinit", 0);
++
++void j7_trace_bsd_syscall(proc_t p, unsigned int code);
++void j7_trace_mach_send(mach_msg_id_t id);
++
++void
++j7_trace_bsd_syscall(proc_t p, unsigned int code)
++{
++	if (j7_trace_ios_init == 1 && proc_getpid(p) >= 2) {
++		os_atomic_store(&p->p_j7_last_syscall, code + 1, relaxed);
++	}
++}
++
++void
++j7_trace_mach_send(mach_msg_id_t id)
++{
++	if (j7_trace_ios_init != 1) {
++		return;
++	}
++	proc_t p = current_proc();
++	if (p != PROC_NULL && proc_getpid(p) >= 2) {
++		os_atomic_store(&p->p_j7_last_mach_send, (uint64_t)(uint32_t)id + 1, relaxed);
++	}
++}
 +
 +static void
-+j7_log_launchd_child_exit(proc_t p, int rv, os_reason_t reason)
++j7_trace_process_exit(proc_t p, int rv, os_reason_t reason)
 +{
++	pid_t pid = proc_getpid(p);
++	if (j7_trace_ios_init != 1 || rv == 0 || pid < 2 || proc_is64bit_data(p)) {
++		return;
++	}
++
 +	pid_t sender = -1;
 +	if (reason != OS_REASON_NULL && reason->osr_namespace == OS_REASON_SIGNAL &&
 +	    reason->osr_kcd_buf != NULL && reason->osr_bufsize != 0) {
@@ -220,52 +277,49 @@ index b7f9e92..484314b 100644
 +			memcpy(&sender, kcdata_iter_payload(iter), sizeof(sender));
 +		}
 +	}
-+	printf("CRASH launchd[2]: wait=0x%x sig=%d reason=%u ns=%u code=0x%llx\n",
-+	    (unsigned int)rv, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0, reason != OS_REASON_NULL ? 1u : 0u,
++	printf("CRASH %s[%d]: wait=0x%x sig=%d ns=%u code=0x%llx\n",
++	    p->p_comm, pid, (unsigned int)rv, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
 +	    reason != OS_REASON_NULL ? reason->osr_namespace : 0u,
 +	    reason != OS_REASON_NULL ? (unsigned long long)reason->osr_code : 0ULL);
-+	printf("CRASH launchd[2]: sender_ctx=%d exit_ctx=%d cs_killed=%u syscall=%d mach_send=%#x\n",
-+	    sender, proc_selfpid(), (proc_getcsflags(p) & CS_KILLED) ? 1u : 0u,
-+	    os_atomic_load(&j7_pid2_last_bsd_syscall, relaxed),
-+	    (unsigned int)os_atomic_load(&j7_pid2_last_mach_send, relaxed));
++	uint64_t mach_send = os_atomic_load(&p->p_j7_last_mach_send, relaxed);
++	printf("CRASH %s[%d]: syscall=%d mach_send=%#x mach_seen=%u cs_killed=%u sender_ctx=%d\n",
++	    p->p_comm, pid, (int)os_atomic_load(&p->p_j7_last_syscall, relaxed) - 1,
++	    mach_send != 0 ? (unsigned int)(mach_send - 1) : 0u, mach_send != 0 ? 1u : 0u,
++	    (proc_getcsflags(p) & CS_KILLED) ? 1u : 0u, sender);
 +
-+	if (p != current_proc()) {
-+		return;
++	if (p == current_proc()) {
++		thread_t thread = current_thread();
++		struct uthread *ut = get_bsdthread_info(thread);
++		if (ut != NULL && ut->uu_exception != 0) {
++			printf("CRASH %s[%d]: exception=%d exc_code=0x%llx subcode=0x%llx\n",
++			    p->p_comm, pid, ut->uu_exception, (unsigned long long)ut->uu_code,
++			    (unsigned long long)ut->uu_subcode);
++		}
++		arm_saved_state_t *state = find_user_regs(thread);
++		if (state != NULL && is_saved_state32(state)) {
++			arm_saved_state32_t *regs = saved_state32(state);
++			printf("CRASH %s[%d]: pc=%08x lr=%08x sp=%08x\n",
++			    p->p_comm, pid, regs->pc, regs->lr, regs->sp);
++			return;
++		}
 +	}
-+	thread_t thread = current_thread();
-+	struct uthread *ut = get_bsdthread_info(thread);
-+	if (ut != NULL) {
-+		printf("CRASH launchd[2]: exception=%d exc_code=0x%llx subcode=0x%llx\n",
-+		    ut->uu_exception, (unsigned long long)ut->uu_code,
-+		    (unsigned long long)ut->uu_subcode);
-+	}
-+	arm_saved_state_t *state = find_user_regs(thread);
-+	if (state != NULL && is_saved_state32(state)) {
-+		arm_saved_state32_t *regs = saved_state32(state);
-+		printf("CRASH launchd[2]: pc=%08x lr=%08x sp=%08x\n",
-+		    regs->pc, regs->lr, regs->sp);
-+	}
++	printf("CRASH %s[%d]: pc=? lr=? sp=? exit_ctx=%d\n", p->p_comm, pid, proc_selfpid());
 +}
 +#endif
 +
  /*
   * NOTE: exit_with_reason drops a reference on the passed exit_reason
   */
-@@ -1483,6 +1528,14 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
- 	 * Example usage: panic_on_error_exit=launchd,logd,watchdogd
- 	 */
- 	if (rv && strnstr(panic_on_eexit_pcomms, p->p_comm, sizeof(panic_on_eexit_pcomms))) {
+@@ -1586,6 +1660,9 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	proc_transend(p, 1);
+ 	proc_unlock(p);
+ 
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
-+		int ios_init = 0;
-+		if (proc_getpid(p) == 2 && strcmp(p->p_comm, "launchd") == 0 &&
-+		    !proc_is64bit_data(p) &&
-+		    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
-+			j7_log_launchd_child_exit(p, rv, exit_reason);
-+		}
++	j7_trace_process_exit(p, rv, exit_reason);
 +#endif
- 		panic("%s: Process %s with pid %d exited on error with code 0x%x.",
- 		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
- 	}
+ 	proc_prepareexit(p, rv, perf_notify);
+ 
+ 	/* Last thread to terminate will call proc_exit() */
 diff --git a/bsd/sys/imgact.h b/bsd/sys/imgact.h
 index 7bb32fc..9b52582 100644
 --- a/bsd/sys/imgact.h
@@ -280,29 +334,41 @@ index 7bb32fc..9b52582 100644
  };
  
  /*
+diff --git a/bsd/sys/proc_internal.h b/bsd/sys/proc_internal.h
+index dd36465..8cf2d78 100644
+--- a/bsd/sys/proc_internal.h
++++ b/bsd/sys/proc_internal.h
+@@ -481,6 +481,11 @@ struct proc {
+ #endif /* CONFIG_PROC_UDATA_STORAGE */
+ 
+ 	char * p_subsystem_root_path;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	/* Zero means unobserved. Recorded syscall numbers and Mach IDs are stored plus one. */
++	_Atomic uint32_t p_j7_last_syscall;
++	_Atomic uint64_t p_j7_last_mach_send;
++#endif
+ };
+ 
+ /*
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 3faec52..7e92ab4 100644
+index 3faec52..03ac6b7 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -117,9 +117,11 @@
- #include <sys/codesign.h>
- 
- #include <libkern/coreanalytics/coreanalytics.h>
-+#include <os/atomic_private.h>
+@@ -120,6 +120,7 @@
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
  extern bool j7_armv7_launchd_child(void);
-+extern int j7_pid2_last_mach_send;
++extern void j7_trace_mach_send(mach_msg_id_t id);
  #endif
  
  #ifndef offsetof
-@@ -742,10 +744,16 @@ mach_msg_copyin_user_header(
+@@ -742,10 +743,16 @@ mach_msg_copyin_user_header(
  
  	mach_msg_option64_t init_destination = 0;
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
 +	task_t task = current_task();
-+	if (task_pid(task) == 2 && !task_has_64Bit_addr(task)) {
-+		os_atomic_store(&j7_pid2_last_mach_send, user_base.header.msgh_id, relaxed);
++	if (!task_has_64Bit_addr(task)) {
++		j7_trace_mach_send(user_base.header.msgh_id);
 +	}
 +
  	/* Match the MIG requests sent by the original iOS 6 stubs. */
@@ -313,7 +379,7 @@ index 3faec52..7e92ab4 100644
  	bool known_request = false;
  	mach_msg_option64_t destination = MACH64_SEND_KOBJECT_CALL;
  	switch (user_base.header.msgh_id) {
-@@ -822,6 +830,15 @@ mach_msg_copyin_user_header(
+@@ -822,6 +829,15 @@ mach_msg_copyin_user_header(
  		known_request = msg_size >= thread_policy_min_size &&
  		    msg_size <= thread_policy_min_size + 5 * sizeof(int32_t);
  		break;
@@ -329,7 +395,7 @@ index 3faec52..7e92ab4 100644
  	}
  	const mach_msg_id_t request_id = user_base.header.msgh_id;
  	const bool launchd_child_request = request_id == 3409 || /* task_get_special_port */
-@@ -831,7 +848,6 @@ mach_msg_copyin_user_header(
+@@ -831,7 +847,6 @@ mach_msg_copyin_user_header(
  	    request_id == 3404 || /* mach_ports_lookup */
  	    request_id == 407; /* launchd post-fork ping */
  	int ios_init = 0;
@@ -337,7 +403,7 @@ index 3faec52..7e92ab4 100644
  	if (known_request &&
  	    user_base.header.msgh_bits == request_bits &&
  	    !task_has_64Bit_addr(task) &&
-@@ -845,6 +861,15 @@ mach_msg_copyin_user_header(
+@@ -845,6 +860,15 @@ mach_msg_copyin_user_header(
  		/* Apply mach_msg2's destination check for the expected port type. */
  		*send_options |= MACH64_MACH_MSG2 | init_destination;
  	} else if (!mach_msg_legacy_allowed(&user_base.header)) {
@@ -353,3 +419,15 @@ index 3faec52..7e92ab4 100644
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
  		/*
  		 * this should be MACH_SEND_INVALID_OPTIONS,
+@@ -1320,6 +1344,11 @@ mach_msg2_trap(
+ 			.msgh_voucher_port = (mach_port_name_t) (mv_id),
+ 			.msgh_id           = (mach_msg_id_t)    (mv_id >> 32),
+ 		};
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		if (!task_has_64Bit_addr(current_task())) {
++			j7_trace_mach_send(user_header.msgh_id);
++		}
++#endif
+ 
+ 		/*
+ 		 * if it's not to a message queue and user attempts to send aux data,
