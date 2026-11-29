@@ -1,0 +1,359 @@
+diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
+index 56e9809..866e160 100644
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -16,6 +16,7 @@
+ #include <sys/disk.h>
+ #include <sys/errno.h>
+ #include <sys/proc.h>
++#include <sys/stat.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/kalloc.h>
+@@ -90,6 +91,12 @@ static char emmc_partition_name[16] = "SYSTEM";
+ static dev_t emmc_bdev;
+ static bool emmc_ready;
+ static bool emmc_writable;
++/* Indexed by file-relative 512-byte sector. Zero means use the backing HFSX. */
++#define EMMC_OVERLAY_BYTES (64u << 20)
++#define EMMC_OVERLAY_SECTORS (EMMC_OVERLAY_BYTES / 512u)
++static uint32_t *emmc_overlay_slots;
++static uint8_t *emmc_overlay_data;
++static uint32_t emmc_overlay_used;
+ static uint64_t emmc_log_first_lba, emmc_log_nsectors;
+ static bool emmc_log_enabled;
+ static char emmc_log_ring[A5_LOG_SIZE];
+@@ -718,10 +725,57 @@ a5xelte_emmc_probe(void)
+ 	}
+ }
+ 
++bool a5xelte_emmc_is_file_root(dev_t dev);
++
++bool
++a5xelte_emmc_is_file_root(dev_t dev)
++{
++	return emmc_ready && dev == emmc_bdev && emmc_root_file_extents != NULL;
++}
++
++static void
++emmc_init_overlay(void)
++{
++	int ios_init = 0, enabled = 0;
++	if (emmc_root_file_extents == NULL ||
++	    !PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) || ios_init != 1 ||
++	    !PE_parse_boot_argn("emmcramoverlay", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++
++	/* Bound the index as well as the data pool: up to 8 MiB of indices. */
++	if (emmc_nsectors > (EMMC_OVERLAY_BYTES / 8u) / sizeof(*emmc_overlay_slots)) {
++		printf("A5XELTE eMMC: HFSX too large for RAM overlay index\n");
++		return;
++	}
++	size_t index_size = (size_t)emmc_nsectors * sizeof(*emmc_overlay_slots);
++	uint32_t *slots = kalloc_data(index_size, Z_WAITOK | Z_ZERO);
++	if (slots == NULL) {
++		printf("A5XELTE eMMC: cannot allocate RAM overlay index\n");
++		return;
++	}
++	uint8_t *data = kalloc_data(EMMC_OVERLAY_BYTES, Z_WAITOK);
++	if (data == NULL) {
++		kfree_data(slots, index_size);
++		printf("A5XELTE eMMC: cannot allocate RAM overlay data\n");
++		return;
++	}
++	emmc_overlay_data = data;
++	emmc_overlay_slots = slots;
++	printf("A5XELTE eMMC: HFSX RAM overlay, %u MiB data\n", EMMC_OVERLAY_BYTES >> 20);
++}
++
+ static int
+-emmc_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++emmc_open(__unused dev_t dev, int flags, int devtype, __unused struct proc *p)
+ {
+-	return !emmc_ready ? ENXIO : ((flags & FWRITE) && !emmc_writable ? EROFS : 0);
++	if (!emmc_ready) {
++		return ENXIO;
++	}
++	if ((flags & FWRITE) && !emmc_writable &&
++	    (devtype != S_IFBLK || emmc_overlay_slots == NULL)) {
++		return EROFS;
++	}
++	return 0;
+ }
+ 
+ static int
+@@ -754,6 +808,62 @@ emmc_root_lba(uint64_t sector, uint32_t *sectors_left)
+ 	return 0;
+ }
+ 
++/* The caller holds the eMMC mutex and has bounded the run to one extent. */
++static int
++emmc_read_root_sectors(uint64_t sector, uint32_t lba, uint32_t count, uint8_t *out)
++{
++	if (emmc_overlay_slots == NULL) {
++		return emmc_read_sectors(lba, count, out);
++	}
++	for (uint32_t i = 0; i < count;) {
++		uint32_t slot = emmc_overlay_slots[sector + i];
++		if (slot != 0) {
++			memcpy(out + (size_t)i * 512u,
++			    emmc_overlay_data + (size_t)(slot - 1) * 512u, 512u);
++			i++;
++			continue;
++		}
++		uint32_t run = 1;
++		while (run < count - i && emmc_overlay_slots[sector + i + run] == 0) {
++			run++;
++		}
++		int error = emmc_read_sectors(lba + i, run, out + (size_t)i * 512u);
++		if (error) {
++			return error;
++		}
++		i += run;
++	}
++	return 0;
++}
++
++/* Check the full request under the mutex before modifying any sector. */
++static int
++emmc_overlay_write(uint64_t offset, uint32_t count, const uint8_t *data)
++{
++	if ((offset | count) & 511u) {
++		return EINVAL;
++	}
++	uint32_t *slots = emmc_overlay_slots + offset / 512u;
++	uint32_t sectors = count / 512u;
++	uint32_t available = EMMC_OVERLAY_SECTORS - emmc_overlay_used;
++	for (uint32_t i = 0; i < sectors; i++) {
++		if (slots[i] == 0) {
++			if (available == 0) {
++				return EIO;
++			}
++			available--;
++		}
++	}
++	for (uint32_t i = 0; i < sectors; i++) {
++		if (slots[i] == 0) {
++			slots[i] = ++emmc_overlay_used;
++		}
++		memcpy(emmc_overlay_data + (size_t)(slots[i] - 1) * 512u,
++		    data + (size_t)i * 512u, 512u);
++	}
++	return 0;
++}
++
+ static void
+ emmc_strategy(buf_t bp)
+ {
+@@ -762,17 +872,19 @@ emmc_strategy(buf_t bp)
+ 	uint32_t count = buf_count(bp);
+ 	uint64_t bytes = emmc_nsectors * 512u;
+ 	uint64_t off = 0;
++	const uint32_t secsize = emmc_secsize;
++	const bool read = (buf_flags(bp) & B_READ) != 0;
+ 	buf_setresid(bp, count);
+ 	if (!emmc_ready) {
+ 		error = ENXIO;
+ 	} else if (buf_flags(bp) & B_PHYS) {
+-		error = (buf_flags(bp) & B_READ) ? EIO : EROFS;
+-	} else if (!(buf_flags(bp) & B_READ) && !emmc_writable) {
++		error = read ? EIO : EROFS;
++	} else if (!read && !emmc_writable && emmc_overlay_slots == NULL) {
+ 		error = EROFS;
+-	} else if (buf_blkno(bp) < 0) {
++	} else if (buf_blkno(bp) < 0 || (uint64_t)buf_blkno(bp) > bytes / secsize) {
+ 		error = EINVAL;
+ 	} else {
+-		off = (uint64_t)buf_blkno(bp) * emmc_secsize;
++		off = (uint64_t)buf_blkno(bp) * secsize;
+ 		if (off > bytes || count > bytes - off) {
+ 			error = EINVAL;
+ 		}
+@@ -785,6 +897,14 @@ emmc_strategy(buf_t bp)
+ 		goto done;
+ 	}
+ 	lck_mtx_lock(&a5xelte_emmc_lock);
++	if (!read && emmc_overlay_slots != NULL) {
++		error = emmc_overlay_write(off, count, (const uint8_t *)vaddr);
++		if (!error) {
++			buf_setresid(bp, 0);
++		}
++		goto unmap;
++	}
++
+ 	for (uint32_t n = 0; n < count;) {
+ 		uint64_t pos = off + n;
+ 		uint32_t skip = pos & 511u;
+@@ -795,9 +915,9 @@ emmc_strategy(buf_t bp)
+ 			error = EIO;
+ 			break;
+ 		}
+-		if (emmc_fast && (buf_flags(bp) & B_READ) && skip == 0 && count - n >= 1024u && sectors_left >= 2) {
++		if (emmc_fast && read && skip == 0 && count - n >= 1024u && sectors_left >= 2) {
+ 			uint32_t run = MIN(MIN((count - n) / 512u, EMMC_MAX_RUN), sectors_left);
+-			error = emmc_read_sectors(lba, run, (uint8_t *)vaddr + n);
++			error = emmc_read_root_sectors(pos / 512u, lba, run, (uint8_t *)vaddr + n);
+ 			if (error) {
+ 				break;
+ 			}
+@@ -805,8 +925,9 @@ emmc_strategy(buf_t bp)
+ 			buf_setresid(bp, count - n);
+ 			continue;
+ 		}
+-		if (buf_flags(bp) & B_READ) {
+-			error = emmc_read_sector(lba, emmc_bounce);
++		if (read) {
++			error = emmc_overlay_slots == NULL ? emmc_read_sector(lba, emmc_bounce) :
++			    emmc_read_root_sectors(pos / 512u, lba, 1, emmc_bounce);
+ 			if (!error) {
+ 				memcpy(vaddr + n, emmc_bounce + skip, take);
+ 			}
+@@ -825,6 +946,7 @@ emmc_strategy(buf_t bp)
+ 		n += take;
+ 		buf_setresid(bp, count - n);
+ 	}
++unmap:
+ 	lck_mtx_unlock(&a5xelte_emmc_lock);
+ 	buf_unmap(bp);
+ done:
+@@ -857,13 +979,13 @@ emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*(uint64_t *)data = emmc_nsectors * 512u / emmc_secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+-		*(uint32_t *)data = emmc_writable ? 1 : 0;
++		*(uint32_t *)data = emmc_writable || emmc_overlay_slots != NULL;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTREAD:
+ 		*(uint64_t *)data = 1;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
+-		*(uint64_t *)data = emmc_writable ? 1 : 0;
++		*(uint64_t *)data = emmc_writable || emmc_overlay_slots != NULL;
+ 		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+ 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+@@ -871,6 +993,11 @@ emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		return 0;
+ 	case DKIOCSYNCHRONIZE:
+ 	case DKIOCSYNCHRONIZECACHE:
++		if (emmc_overlay_slots != NULL) {
++			/* Serialize with in-flight strategy writes. The overlay is volatile. */
++			lck_mtx_lock(&a5xelte_emmc_lock);
++			lck_mtx_unlock(&a5xelte_emmc_lock);
++		}
+ 		return 0;
+ 	default:
+ 		return ENOTTY;
+@@ -923,7 +1050,7 @@ emmc_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 		    bytes - offset), available);
+ 		const uint32_t run = (skip + count + 511u) / 512u;
+ 		lck_mtx_lock(&a5xelte_emmc_lock);
+-		error = emmc_read_sectors(lba, run, bounce);
++		error = emmc_read_root_sectors(offset / 512u, lba, run, bounce);
+ 		lck_mtx_unlock(&a5xelte_emmc_lock);
+ 		if (error) {
+ 			break;
+@@ -950,9 +1077,23 @@ static const struct bdevsw emmc_bdevsw = {
+ 	.d_type = D_DISK,
+ };
+ 
++static int
++emmc_raw_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	if (emmc_overlay_slots != NULL && cmd == DKIOCISWRITABLE) {
++		*(uint32_t *)data = 0;
++		return 0;
++	}
++	if (emmc_overlay_slots != NULL && cmd == DKIOCGETMAXBLOCKCOUNTWRITE) {
++		*(uint64_t *)data = 0;
++		return 0;
++	}
++	return emmc_ioctl(dev, cmd, data, flag, p);
++}
++
+ static const struct cdevsw emmc_cdevsw = {
+ 	.d_open = emmc_open, .d_close = emmc_close, .d_read = emmc_read,
+-	.d_write = emmc_write, .d_ioctl = emmc_ioctl, .d_stop = eno_stop,
++	.d_write = emmc_write, .d_ioctl = emmc_raw_ioctl, .d_stop = eno_stop,
+ 	.d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select,
+ 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_reserved_1 = eno_getc,
+ 	.d_reserved_2 = eno_putc, .d_type = D_DISK,
+@@ -1077,6 +1218,7 @@ a5xelte_emmc_rootdev(dev_t *dev)
+ 			return ENXIO;
+ 		}
+ 		emmc_bdev = makedev(bmajor, 0);
++		emmc_init_overlay();
+ 		devfs_make_node(emmc_bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
+ 		devfs_make_node(makedev(cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
+ 		emmc_ready = true;
+diff --git a/bsd/miscfs/specfs/spec_vnops.c b/bsd/miscfs/specfs/spec_vnops.c
+index 4ab3ef3..da699f5 100644
+--- a/bsd/miscfs/specfs/spec_vnops.c
++++ b/bsd/miscfs/specfs/spec_vnops.c
+@@ -104,6 +104,19 @@
+ #endif /* CONFIG_IO_COMPRESSION_STATS */
+ 
+ /* XXX following three prototypes should be in a header file somewhere */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++extern bool a5xelte_emmc_is_file_root(dev_t dev);
++
++static bool
++j7_ios6_root_read(dev_t dev, int mode, struct proc *p)
++{
++	int ios_init = 0;
++	return (mode & (FREAD | FWRITE)) == FREAD && p != NULL &&
++	       !proc_is64bit(p) && a5xelte_emmc_is_file_root(dev) &&
++	       PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++}
++#endif
++
+ extern dev_t    chrtoblk(dev_t dev);
+ extern boolean_t        iskmemdev(dev_t dev);
+ extern int bpfkqfilter(dev_t dev, struct knote *kn);
+@@ -407,8 +420,13 @@ spec_open(struct vnop_open_args *ap)
+ 		 * Do not allow opens of block devices that are
+ 		 * currently mounted.
+ 		 */
+-		if ((error = vfs_mountedon(vp))) {
+-			return error;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++		if (!j7_ios6_root_read(dev, ap->a_mode, p))
++#endif
++		{
++			if ((error = vfs_mountedon(vp))) {
++				return error;
++			}
+ 		}
+ 
+ 		devsw_lock(dev, S_IFBLK);
+@@ -795,6 +813,14 @@ spec_ioctl(struct vnop_ioctl_args *ap)
+ 		break;
+ 
+ 	case VBLK:
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++		/* Read-only opens must not grant control of the mounted device geometry. */
++		if (ap->a_command == DKIOCSETBLOCKSIZE && !vfs_context_iskernel(ap->a_context) &&
++		    j7_ios6_root_read(dev, ap->a_fflag, p) && vfs_mountedon(ap->a_vp)) {
++			retval = EBUSY;
++			break;
++		}
++#endif
+ 		retval = (*bdevsw[major(dev)].d_ioctl)(dev, ap->a_command, ap->a_data, ap->a_fflag, p);
+ 		if (!retval && ap->a_command == DKIOCSETBLOCKSIZE) {
+ 			ap->a_vp->v_specsize = *(uint32_t *)ap->a_data;
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index 17300d9..569d165 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -955,6 +955,10 @@ mach_msg_copyin_user_header(
+ 		request_bits |= MACH_MSGH_BITS_COMPLEX;
+ 		known_request = descriptors == 1 && msg_size == 100;
+ 		break;
++	case 2805: /* io_registry_entry_get_property, inline io_name_t[128] */
++		known_request = msg_size >= 40 && msg_size <= 168;
++		known_id = known_request && user_base.header.msgh_bits == request_bits;
++		break;
+ 	case 2809: /* io_registry_entry_from_path, inline io_string_t[512] */
+ 		known_request = msg_size >= 40 && msg_size <= 552;
+ 		known_id = known_request && user_base.header.msgh_bits == request_bits;
