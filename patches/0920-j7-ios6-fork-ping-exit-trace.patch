@@ -789,3 +789,94 @@ index bc11b9a..93b57e0 100644
  	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
  		/* Old MIG allocates its reply port through this trap. */
  		flags |= IPC_PORT_INIT_REPLY;
+diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
+index f4631cf..56e9809 100644
+--- a/bsd/dev/a5xelte_emmc.c
++++ b/bsd/dev/a5xelte_emmc.c
+@@ -18,6 +18,7 @@
+ #include <sys/proc.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
++#include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
+@@ -764,6 +765,8 @@ emmc_strategy(buf_t bp)
+ 	buf_setresid(bp, count);
+ 	if (!emmc_ready) {
+ 		error = ENXIO;
++	} else if (buf_flags(bp) & B_PHYS) {
++		error = (buf_flags(bp) & B_READ) ? EIO : EROFS;
+ 	} else if (!(buf_flags(bp) & B_READ) && !emmc_writable) {
+ 		error = EROFS;
+ 	} else if (buf_blkno(bp) < 0) {
+@@ -881,16 +884,64 @@ emmc_psize(__unused dev_t dev)
+ }
+ 
+ static int
+-emmc_read(dev_t dev, struct uio *uio, __unused int ioflag)
++emmc_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	return physio(emmc_strategy, NULL, dev, B_READ, minphys, uio, (int)emmc_secsize);
++	const uint64_t bytes = emmc_nsectors * 512u;
++	const uint32_t max_sectors = MIN(MAXPHYS / 512u, EMMC_MAX_RUN);
++	const size_t allocation_size = max_sectors * 512u + 511u;
++	int error = 0;
++
++	if (!emmc_ready) {
++		return ENXIO;
++	}
++	if (uio_offset(uio) < 0 || (uint64_t)uio_offset(uio) > bytes) {
++		return EINVAL;
++	}
++	if ((uint64_t)uio_offset(uio) == bytes || uio_resid(uio) == 0) {
++		return 0;
++	}
++
++	/* The controller only sees the sector-aligned kernel bounce buffer. */
++	void *allocation = kalloc_data(allocation_size, Z_WAITOK);
++	if (allocation == NULL) {
++		return ENOMEM;
++	}
++	uint8_t *bounce = (uint8_t *)(((uintptr_t)allocation + 511u) & ~(uintptr_t)511u);
++
++	while (uio_resid(uio) > 0 && (uint64_t)uio_offset(uio) < bytes) {
++		const uint64_t offset = (uint64_t)uio_offset(uio);
++		const uint32_t skip = offset % 512u;
++		uint32_t sectors_left;
++		const uint32_t lba = emmc_root_lba(offset / 512u, &sectors_left);
++		if (sectors_left == 0) {
++			error = EIO;
++			break;
++		}
++
++		const uint32_t available = MIN(max_sectors, sectors_left) * 512u - skip;
++		const uint32_t count = (uint32_t)MIN(MIN((uint64_t)uio_resid(uio),
++		    bytes - offset), available);
++		const uint32_t run = (skip + count + 511u) / 512u;
++		lck_mtx_lock(&a5xelte_emmc_lock);
++		error = emmc_read_sectors(lba, run, bounce);
++		lck_mtx_unlock(&a5xelte_emmc_lock);
++		if (error) {
++			break;
++		}
++
++		error = uiomove((caddr_t)bounce + skip, (int)count, uio);
++		if (error) {
++			break;
++		}
++	}
++	kfree_data(allocation, allocation_size);
++	return error;
+ }
+ 
+ static int
+-emmc_write(dev_t dev, struct uio *uio, __unused int ioflag)
++emmc_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
+ {
+-	return emmc_writable ? physio(emmc_strategy, NULL, dev, B_WRITE,
+-	    minphys, uio, (int)emmc_secsize) : EROFS;
++	return EROFS;
+ }
+ 
+ static const struct bdevsw emmc_bdevsw = {
