@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
-index 56e9809..6cbfbb2 100644
+index 56e9809..fae4248 100644
 --- a/bsd/dev/a5xelte_emmc.c
 +++ b/bsd/dev/a5xelte_emmc.c
 @@ -16,6 +16,7 @@
@@ -10,10 +10,13 @@ index 56e9809..6cbfbb2 100644
  #include <sys/uio.h>
  #include <miscfs/devfs/devfs.h>
  #include <kern/kalloc.h>
-@@ -90,6 +91,12 @@ static char emmc_partition_name[16] = "SYSTEM";
+@@ -90,6 +91,15 @@ static char emmc_partition_name[16] = "SYSTEM";
  static dev_t emmc_bdev;
  static bool emmc_ready;
  static bool emmc_writable;
++#if DEVELOPMENT
++static bool emmc_overlay_probe;
++#endif
 +/* Indexed by file-relative 512-byte sector. Zero means use the backing HFSX. */
 +#define EMMC_OVERLAY_BYTES (64u << 20)
 +#define EMMC_OVERLAY_SECTORS (EMMC_OVERLAY_BYTES / 512u)
@@ -23,7 +26,7 @@ index 56e9809..6cbfbb2 100644
  static uint64_t emmc_log_first_lba, emmc_log_nsectors;
  static bool emmc_log_enabled;
  static char emmc_log_ring[A5_LOG_SIZE];
-@@ -718,10 +725,57 @@ a5xelte_emmc_probe(void)
+@@ -718,10 +728,72 @@ a5xelte_emmc_probe(void)
  	}
  }
  
@@ -34,6 +37,16 @@ index 56e9809..6cbfbb2 100644
 +{
 +	return emmc_ready && dev == emmc_bdev && emmc_root_file_extents != NULL;
 +}
++
++#if DEVELOPMENT
++bool a5xelte_emmc_overlay_probe_enabled(dev_t dev);
++
++bool
++a5xelte_emmc_overlay_probe_enabled(dev_t dev)
++{
++	return a5xelte_emmc_is_file_root(dev) && emmc_overlay_probe;
++}
++#endif
 +
 +static void
 +emmc_init_overlay(void)
@@ -64,6 +77,11 @@ index 56e9809..6cbfbb2 100644
 +	}
 +	emmc_overlay_data = data;
 +	emmc_overlay_slots = slots;
++#if DEVELOPMENT
++	int probe = 0;
++	emmc_overlay_probe = PE_parse_boot_argn("j7overlayprobe", &probe, sizeof(probe)) &&
++	    probe == 1;
++#endif
 +	printf("A5XELTE eMMC: HFSX RAM overlay, %u MiB data\n", EMMC_OVERLAY_BYTES >> 20);
 +}
 +
@@ -83,7 +101,7 @@ index 56e9809..6cbfbb2 100644
  }
  
  static int
-@@ -754,6 +808,62 @@ emmc_root_lba(uint64_t sector, uint32_t *sectors_left)
+@@ -754,6 +826,62 @@ emmc_root_lba(uint64_t sector, uint32_t *sectors_left)
  	return 0;
  }
  
@@ -146,12 +164,15 @@ index 56e9809..6cbfbb2 100644
  static void
  emmc_strategy(buf_t bp)
  {
-@@ -762,17 +872,19 @@ emmc_strategy(buf_t bp)
+@@ -762,17 +890,22 @@ emmc_strategy(buf_t bp)
  	uint32_t count = buf_count(bp);
  	uint64_t bytes = emmc_nsectors * 512u;
  	uint64_t off = 0;
 +	const uint32_t secsize = emmc_secsize;
 +	const bool read = (buf_flags(bp) & B_READ) != 0;
++#if DEVELOPMENT
++	bool first_write = false;
++#endif
  	buf_setresid(bp, count);
  	if (!emmc_ready) {
  		error = ENXIO;
@@ -170,11 +191,14 @@ index 56e9809..6cbfbb2 100644
  		if (off > bytes || count > bytes - off) {
  			error = EINVAL;
  		}
-@@ -785,6 +897,14 @@ emmc_strategy(buf_t bp)
+@@ -785,6 +918,17 @@ emmc_strategy(buf_t bp)
  		goto done;
  	}
  	lck_mtx_lock(&a5xelte_emmc_lock);
 +	if (!read && emmc_overlay_slots != NULL) {
++#if DEVELOPMENT
++		first_write = emmc_overlay_probe && emmc_overlay_used == 0;
++#endif
 +		error = emmc_overlay_write(off, count, (const uint8_t *)vaddr);
 +		if (!error) {
 +			buf_setresid(bp, 0);
@@ -185,7 +209,7 @@ index 56e9809..6cbfbb2 100644
  	for (uint32_t n = 0; n < count;) {
  		uint64_t pos = off + n;
  		uint32_t skip = pos & 511u;
-@@ -795,9 +915,9 @@ emmc_strategy(buf_t bp)
+@@ -795,9 +939,9 @@ emmc_strategy(buf_t bp)
  			error = EIO;
  			break;
  		}
@@ -197,7 +221,7 @@ index 56e9809..6cbfbb2 100644
  			if (error) {
  				break;
  			}
-@@ -805,8 +925,9 @@ emmc_strategy(buf_t bp)
+@@ -805,8 +949,9 @@ emmc_strategy(buf_t bp)
  			buf_setresid(bp, count - n);
  			continue;
  		}
@@ -209,15 +233,22 @@ index 56e9809..6cbfbb2 100644
  			if (!error) {
  				memcpy(vaddr + n, emmc_bounce + skip, take);
  			}
-@@ -825,6 +946,7 @@ emmc_strategy(buf_t bp)
+@@ -825,8 +970,14 @@ emmc_strategy(buf_t bp)
  		n += take;
  		buf_setresid(bp, count - n);
  	}
 +unmap:
  	lck_mtx_unlock(&a5xelte_emmc_lock);
  	buf_unmap(bp);
++#if DEVELOPMENT
++	if (first_write && error == 0) {
++		printf("J7 overlay: first write sector=%llu bytes=%u\n", off / 512u, count);
++	}
++#endif
  done:
-@@ -857,13 +979,13 @@ emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 	if (error) {
+ 		buf_seterror(bp, error);
+@@ -857,13 +1008,13 @@ emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
  		*(uint64_t *)data = emmc_nsectors * 512u / emmc_secsize;
  		return 0;
  	case DKIOCISWRITABLE:
@@ -233,7 +264,7 @@ index 56e9809..6cbfbb2 100644
  		return 0;
  	case DKIOCGETMAXSEGMENTCOUNTREAD:
  	case DKIOCGETMAXSEGMENTCOUNTWRITE:
-@@ -871,6 +993,11 @@ emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+@@ -871,6 +1022,11 @@ emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
  		return 0;
  	case DKIOCSYNCHRONIZE:
  	case DKIOCSYNCHRONIZECACHE:
@@ -245,7 +276,7 @@ index 56e9809..6cbfbb2 100644
  		return 0;
  	default:
  		return ENOTTY;
-@@ -880,7 +1007,7 @@ emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+@@ -880,7 +1036,7 @@ emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
  static int
  emmc_psize(__unused dev_t dev)
  {
@@ -254,7 +285,7 @@ index 56e9809..6cbfbb2 100644
  }
  
  static int
-@@ -923,7 +1050,7 @@ emmc_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+@@ -923,7 +1079,7 @@ emmc_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
  		    bytes - offset), available);
  		const uint32_t run = (skip + count + 511u) / 512u;
  		lck_mtx_lock(&a5xelte_emmc_lock);
@@ -263,7 +294,7 @@ index 56e9809..6cbfbb2 100644
  		lck_mtx_unlock(&a5xelte_emmc_lock);
  		if (error) {
  			break;
-@@ -950,9 +1077,23 @@ static const struct bdevsw emmc_bdevsw = {
+@@ -950,9 +1106,23 @@ static const struct bdevsw emmc_bdevsw = {
  	.d_type = D_DISK,
  };
  
@@ -288,7 +319,7 @@ index 56e9809..6cbfbb2 100644
  	.d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select,
  	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_reserved_1 = eno_getc,
  	.d_reserved_2 = eno_putc, .d_type = D_DISK,
-@@ -1077,6 +1218,7 @@ a5xelte_emmc_rootdev(dev_t *dev)
+@@ -1077,6 +1247,7 @@ a5xelte_emmc_rootdev(dev_t *dev)
  			return ENXIO;
  		}
  		emmc_bdev = makedev(bmajor, 0);
@@ -351,6 +382,95 @@ index 4ab3ef3..da699f5 100644
  		retval = (*bdevsw[major(dev)].d_ioctl)(dev, ap->a_command, ap->a_data, ap->a_fflag, p);
  		if (!retval && ap->a_command == DKIOCSETBLOCKSIZE) {
  			ap->a_vp->v_specsize = *(uint32_t *)ap->a_data;
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 23ee4d5..1c404ec 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -826,6 +826,42 @@ vfs_notify_mount(vnode_t pdvp)
+  */
+ boolean_t root_fs_upgrade_try = FALSE;
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++extern bool a5xelte_emmc_overlay_probe_enabled(dev_t dev);
++
++static void
++j7_overlay_probe_file(vfs_context_t ctx)
++{
++	static const char path[] = "/private/var/.j7-overlay-probe";
++	char marker[] = "J7 RAM overlay\n";
++	char readback[sizeof(marker)] = {0};
++	const int mode = FREAD | FWRITE | O_CREAT | O_EXCL | O_NOFOLLOW;
++	vnode_t vp;
++	int open_error = vnode_open(path, mode, 0600,
++	    VNODE_LOOKUP_NOCROSSMOUNT, &vp, ctx);
++	if (open_error != 0) {
++		printf("J7 overlay: probe create=%d\n", open_error);
++		return;
++	}
++
++	kauth_cred_t cred = vfs_context_ucred(ctx);
++	proc_t proc = vfs_context_proc(ctx);
++	int write_error = vn_rdwr(UIO_WRITE, vp, marker, sizeof(marker), 0,
++	    UIO_SYSSPACE, IO_UNIT | IO_SYNC | IO_NOCACHE, cred, NULL, proc);
++	int sync_error = -1, read_error = -1;
++	if (write_error == 0) {
++		sync_error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		read_error = vn_rdwr(UIO_READ, vp, readback, sizeof(readback), 0,
++		    UIO_SYSSPACE, IO_NOCACHE, cred, NULL, proc);
++	}
++	int close_error = vnode_close(vp, FREAD | FWRITE | FWASWRITTEN, ctx);
++	printf("J7 overlay: probe write=%d sync=%d read=%d match=%d close=%d\n",
++	    write_error, sync_error, read_error,
++	    read_error == 0 && memcmp(marker, readback, sizeof(marker)) == 0,
++	    close_error);
++}
++#endif
++
+ int
+ __mac_mount(struct proc *p, register struct __mac_mount_args *uap, __unused int32_t *retval)
+ {
+@@ -840,6 +876,9 @@ __mac_mount(struct proc *p, register struct __mac_mount_args *uap, __unused int3
+ 	size_t labelsz = 0;
+ 	int flags = uap->flags;
+ 	int error;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	bool run_probe = false;
++#endif
+ #if CONFIG_IMGSRC_ACCESS || CONFIG_MACF
+ 	boolean_t is_64bit = IS_64BIT_PROCESS(p);
+ #else
+@@ -969,6 +1008,19 @@ __mac_mount(struct proc *p, register struct __mac_mount_args *uap, __unused int3
+ 	    labelstr, ctx);
+ 
+ out:
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if ((flags & MNT_UPDATE) && vp != NULLVP && vnode_isvroot(vp) &&
++	    !proc_is64bit(p)) {
++		mount_t root_mount = vnode_mount(vp);
++		if (root_mount != NULL && (root_mount->mnt_flag & MNT_ROOTFS) &&
++		    root_mount->mnt_devvp != NULLVP &&
++		    a5xelte_emmc_overlay_probe_enabled(vnode_specrdev(root_mount->mnt_devvp))) {
++			bool readonly = (root_mount->mnt_flag & MNT_RDONLY) != 0;
++			printf("J7 overlay: MNT_UPDATE error=%d readonly=%d\n", error, readonly);
++			run_probe = error == 0 && !readonly && vfs_context_suser(ctx) == 0;
++		}
++	}
++#endif
+ 
+ #if CONFIG_MACF
+ 	kfree_data(labelstr, labelsz);
+@@ -983,6 +1035,11 @@ out:
+ 	if (need_nameidone) {
+ 		nameidone(&nd);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (run_probe) {
++		j7_overlay_probe_file(ctx);
++	}
++#endif
+ 
+ 	return error;
+ }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
 index 17300d9..569d165 100644
 --- a/osfmk/ipc/mach_msg.c
