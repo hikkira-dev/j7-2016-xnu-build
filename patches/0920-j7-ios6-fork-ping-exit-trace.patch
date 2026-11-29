@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 9b95fde..67db120 100644
+index 9b95fde..187c639 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -44,6 +44,10 @@ extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
@@ -25,8 +25,28 @@ index 9b95fde..67db120 100644
  
  #define unix_syscall_kprintf(x...)      /* kprintf("unix_syscall: " x) */
  
+@@ -187,7 +196,7 @@ unix_syscall(
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	int ios_init = 0;
+ 	bool legacy_pthread = (code == SYS_bsdthread_register || code == SYS_bsdthread_create) &&
+-	    is_saved_state32(state) && pid == 1 &&
++	    is_saved_state32(state) &&
+ 	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
+ 	if (legacy_pthread && code == SYS_bsdthread_register) {
+ 		struct bsdthread_register_args *args = (void *)&uthread->uu_arg[0];
+@@ -203,8 +212,8 @@ unix_syscall(
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	if (legacy_pthread) {
+-		printf("ARMv7 PID1 pthread: syscall=%u error=%d result=%x\n",
+-		    (unsigned int)code, error, (unsigned int)uthread->uu_rval[0]);
++		printf("ARMv7 PID%d pthread: syscall=%u error=%d result=%x\n",
++		    pid, (unsigned int)code, error, (unsigned int)uthread->uu_rval[0]);
+ 	}
+ #endif
+ 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index b9facfc..d473183 100644
+index b9facfc..798bc75 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -359,6 +359,65 @@ SYSCTL_INT(_security_mac, OID_AUTO, platform_exec_logging, CTLFLAG_RW, &platform
@@ -105,15 +125,29 @@ index b9facfc..d473183 100644
  	/* Don't allow child process to execute any instructions */
  	if (!spawn) {
  		{
-@@ -3536,6 +3598,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -3500,10 +3562,6 @@ spawn_posix_cred_adopt(proc_t p,
+  *		Handle posix_spawnattr_t
+  *		Handle posix_spawn_file_actions_t
+  */
+-#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+-bool j7_armv7_launchd_child(void);
+-#endif
+-
+ int
+ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ {
+@@ -3534,8 +3592,8 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	int ios_init = 0;
  	const bool legacy_armv7_spawn = !is_64 &&
- 	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
- 	    (proc_pid(ap) == 1 || j7_armv7_launchd_child());
+-	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
+-	    (proc_pid(ap) == 1 || j7_armv7_launchd_child());
++	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
 +	struct j7_exec_trace *j7_trace = j7_exec_trace_begin(ap, uap->path, "posix_spawn");
  #endif
  	task_t old_task = current_task();
  	task_t new_task = NULL;
-@@ -3563,6 +3626,9 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -3563,6 +3621,9 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  		goto bad;
  	}
  	imgp = &__spawn_data->imgp;
@@ -123,7 +157,7 @@ index b9facfc..d473183 100644
  	vap = &__spawn_data->va;
  	origvap = &__spawn_data->origva;
  
-@@ -4773,10 +4839,20 @@ bad:
+@@ -4773,10 +4834,20 @@ bad:
  	}
  
  	if (exec_failure_reason && !spawn_no_exec) {
@@ -144,7 +178,7 @@ index b9facfc..d473183 100644
  	/* Return to both the parent and the child? */
  	if (imgp != NULL && spawn_no_exec) {
  		/*
-@@ -4914,6 +4990,13 @@ proc_exec_switch_task(proc_t old_proc, proc_t new_proc, task_t old_task, task_t
+@@ -4914,6 +4985,13 @@ proc_exec_switch_task(proc_t old_proc, proc_t new_proc, task_t old_task, task_t
  		new_proc->p_return_to_kernel_offset = 0;
  		new_proc->p_pthread_wq_quantum_offset = 0;
  
@@ -158,7 +192,7 @@ index b9facfc..d473183 100644
  		/* If old_proc is session leader, change the leader to new proc */
  		session_replace_leader(old_proc, new_proc);
  
-@@ -5105,6 +5188,9 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
+@@ -5105,6 +5183,9 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
  static int
  execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
  {
@@ -168,7 +202,7 @@ index b9facfc..d473183 100644
  	struct image_params *imgp = NULL;
  	struct vnode_attr *vap = NULL;
  	struct vnode_attr *origvap = NULL;
-@@ -5132,6 +5218,9 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
+@@ -5132,6 +5213,9 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
  		goto exit_with_error;
  	}
  	imgp = &__execve_data->imgp;
@@ -178,7 +212,7 @@ index b9facfc..d473183 100644
  	vap = &__execve_data->va;
  	origvap = &__execve_data->origva;
  
-@@ -5353,6 +5442,13 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
+@@ -5353,6 +5437,13 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
  
  exit_with_error:
  
@@ -192,7 +226,7 @@ index b9facfc..d473183 100644
  	/* terminate the new task it if exec failed  */
  	if (new_task != NULL && task_is_exec_copy(new_task)) {
  		task_terminate_internal(new_task);
-@@ -7601,6 +7697,15 @@ process_signature(proc_t p, struct image_params *imgp, uint32_t exec_platform __
+@@ -7601,6 +7692,15 @@ process_signature(proc_t p, struct image_params *imgp, uint32_t exec_platform __
  	if (proc_platform(p) == PLATFORM_IOS) {
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
  		uint32_t requested_platform = psa != NULL ? psa->psa_platform : exec_platform;
@@ -208,7 +242,7 @@ index b9facfc..d473183 100644
  		if (requested_platform == 0) {
  			boolean_t no_sandbox_entitled = FALSE;
  #if DEBUG || DEVELOPMENT
-@@ -7786,6 +7891,9 @@ done:
+@@ -7786,6 +7886,9 @@ done:
  		if (!unexpected_failure) {
  			proc_csflags_set(p, CS_KILLED);
  		}
@@ -218,6 +252,36 @@ index b9facfc..d473183 100644
  		/* make very sure execution fails */
  		if (vfexec || spawn) {
  			assert(signature_failure_reason != OS_REASON_NULL);
+@@ -8012,29 +8115,3 @@ sysctl_libmalloc_experiments SYSCTL_HANDLER_ARGS
+ }
+ 
+ EXPERIMENT_FACTOR_PROC(_kern, libmalloc_experiments, CTLTYPE_QUAD | CTLFLAG_RW, 0, 0, &sysctl_libmalloc_experiments, "A", "");
+-
+-#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+-bool
+-j7_armv7_launchd_child(void)
+-{
+-	if (proc_selfppid() != 1) {
+-		return false;
+-	}
+-
+-	proc_t parent = proc_find(1);
+-	if (parent == NULL) {
+-		return false;
+-	}
+-	vnode_t parent_image = proc_getexecutablevnode(parent);
+-	vnode_t own_image = proc_getexecutablevnode(current_proc());
+-	bool same_image = own_image != NULLVP && own_image == parent_image;
+-	if (own_image != NULLVP) {
+-		vnode_put(own_image);
+-	}
+-	if (parent_image != NULLVP) {
+-		vnode_put(parent_image);
+-	}
+-	proc_rele(parent);
+-	return same_image;
+-}
+-#endif
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index b7f9e92..c3ce7f6 100644
 --- a/bsd/kern/kern_exit.c
@@ -320,6 +384,32 @@ index b7f9e92..c3ce7f6 100644
  	proc_prepareexit(p, rv, perf_notify);
  
  	/* Last thread to terminate will call proc_exit() */
+diff --git a/bsd/kern/kern_time.c b/bsd/kern/kern_time.c
+index 95d2ea3..a2cc6f4 100644
+--- a/bsd/kern/kern_time.c
++++ b/bsd/kern/kern_time.c
+@@ -131,7 +131,7 @@ gettimeofday(
+ 	bool legacy_timeofday = false;
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	int ios_init = 0;
+-	legacy_timeofday = !IS_64BIT_PROCESS(p) && proc_getpid(p) == 1 &&
++	legacy_timeofday = !IS_64BIT_PROCESS(p) &&
+ 	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
+ #endif
+ 	user_addr_t absolute_time = legacy_timeofday ? USER_ADDR_NULL : uap->mach_absolute_time;
+diff --git a/bsd/pthread/sweet_libpthread/kern/kern_support.c b/bsd/pthread/sweet_libpthread/kern/kern_support.c
+index 5516dd5..d8b2576 100644
+--- a/bsd/pthread/sweet_libpthread/kern/kern_support.c
++++ b/bsd/pthread/sweet_libpthread/kern/kern_support.c
+@@ -281,7 +281,7 @@ _bsdthread_create(struct proc *p,
+ 	if ((flags & PTHREAD_START_CUSTOM) == 0) {
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 		int ios_init = 0;
+-		kernel_stack = !proc_is64bit_data(p) && proc_selfpid() == 1 &&
++		kernel_stack = !proc_is64bit_data(p) &&
+ 		    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
+ #endif
+ 		if (!kernel_stack || user_pthread != 0 || user_stack < 16 ||
 diff --git a/bsd/sys/imgact.h b/bsd/sys/imgact.h
 index 7bb32fc..9b52582 100644
 --- a/bsd/sys/imgact.h
@@ -351,27 +441,33 @@ index dd36465..8cf2d78 100644
  
  /*
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 3faec52..03ac6b7 100644
+index 3faec52..4600c01 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -120,6 +120,7 @@
+@@ -119,7 +119,7 @@
+ #include <libkern/coreanalytics/coreanalytics.h>
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
- extern bool j7_armv7_launchd_child(void);
+-extern bool j7_armv7_launchd_child(void);
 +extern void j7_trace_mach_send(mach_msg_id_t id);
  #endif
  
  #ifndef offsetof
-@@ -742,10 +743,16 @@ mach_msg_copyin_user_header(
+@@ -742,57 +742,184 @@ mach_msg_copyin_user_header(
  
  	mach_msg_option64_t init_destination = 0;
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+-	/* Match the MIG requests sent by the original iOS 6 stubs. */
 +	task_t task = current_task();
 +	if (!task_has_64Bit_addr(task)) {
 +		j7_trace_mach_send(user_base.header.msgh_id);
 +	}
 +
- 	/* Match the MIG requests sent by the original iOS 6 stubs. */
++	int ios_init = 0;
++	const bool legacy_armv7 = !task_has_64Bit_addr(task) &&
++	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++
++	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
  	const mach_msg_size_t thread_policy_min_size = request_prefix + 3 * sizeof(int32_t);
  	mach_msg_bits_t request_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
@@ -379,38 +475,247 @@ index 3faec52..03ac6b7 100644
  	bool known_request = false;
  	mach_msg_option64_t destination = MACH64_SEND_KOBJECT_CALL;
  	switch (user_base.header.msgh_id) {
-@@ -822,6 +829,15 @@ mach_msg_copyin_user_header(
+-	case 3213: /* mach_port_request_notification */
+-		request_bits |= MACH_MSGH_BITS_COMPLEX;
+-		known_request = descriptors == 1 &&
+-		    msg_size == request_prefix + sizeof(mach_msg_body_t) +
+-		    sizeof(mach_msg_user_port_descriptor_t) + 3 * sizeof(int32_t);
+-		break;
+-	case 3218: /* mach_port_set_attributes, with four inline info words */
+-		known_request = msg_size == request_prefix + 7 * sizeof(int32_t);
+-		break;
+-	case 3229: /* mach_port_set_context */
+-		known_request = msg_size == request_prefix + 3 * sizeof(int32_t);
+-		break;
++	case 201: /* host_kernel_version */
++	case 202: /* host_page_size */
++	case 205: /* host_get_io_master */
++	case 213: /* processor_set_default */
++	case 218: /* host_lockgroup_info */
+ 	case 1000: /* clock_get_time */
++	case 3200: /* mach_port_names */
++	case 3401: /* task_terminate */
++	case 3402: /* task_threads */
+ 	case 3404: /* mach_ports_lookup */
++	case 3407: /* task_suspend */
++	case 3408: /* task_resume */
++	case 3411: /* thread_create */
++	case 3605: /* thread_suspend */
++	case 3606: /* thread_resume */
++	case 3607: /* thread_abort */
++	case 3608: /* thread_abort_safely */
++	case 3609: /* thread_depress_abort */
+ 		known_request = msg_size == sizeof(mach_msg_user_header_t);
+ 		break;
++	case 204: /* host_processor_info */
++	case 206: /* host_get_clock_service */
++	case 3201: /* mach_port_type */
++	case 3204: /* mach_port_allocate */
++	case 3205: /* mach_port_destroy */
++	case 3206: /* mach_port_deallocate */
++	case 3211: /* mach_port_get_set_status */
++	case 3222: /* mach_port_get_srights */
++	case 3228: /* mach_port_get_context */
+ 	case 3409: /* task_get_special_port */
+-		known_request = msg_size == request_prefix + sizeof(int32_t);
++	case 3414: /* task_get_exception_ports */
++	case 3610: /* thread_get_special_port */
++	case 3614: /* thread_get_exception_ports */
++	case 3817: /* vm_map_page_query */
++		known_request = msg_size == 36;
++		break;
++	case 200: /* host_info */
++	case 216: /* host_statistics */
++	case 219: /* host_statistics64 */
++	case 1001: /* clock_get_attributes */
++	case 3203: /* mach_port_allocate_name */
++	case 3207: /* mach_port_get_refs */
++	case 3210: /* mach_port_set_mscount */
++	case 3212: /* mach_port_move_member */
++	case 3215: /* mach_port_extract_right */
++	case 3216: /* mach_port_set_seqno */
++	case 3226: /* mach_port_insert_member */
++	case 3227: /* mach_port_extract_member */
++	case 3405: /* task_info */
++	case 3418: /* semaphore_create */
++	case 3433: /* task_get_state */
++	case 3601: /* act_get_state */
++	case 3603: /* thread_get_state */
++	case 3612: /* thread_info */
++	case 3805: /* vm_read */
++	case 4814: /* mach_vm_page_query */
++		known_request = msg_size == 40;
++		break;
++	case 3208: /* mach_port_mod_refs */
++	case 3217: /* mach_port_get_attributes */
++	case 3229: /* mach_port_set_context */
++	case 3421: /* task_policy_get */
++	case 3618: /* thread_policy_get */
++	case 3800: /* vm_region */
++	case 3804: /* vm_inherit */
++	case 3808: /* vm_copy */
++	case 3809: /* vm_read_overwrite */
++	case 3810: /* vm_msync */
++	case 3811: /* vm_behavior_set */
++	case 3821: /* vm_region_recurse */
++	case 3822: /* vm_region_recurse_64 */
++	case 3824: /* vm_region_64 */
++	case 3830: /* vm_purgable_control */
++		known_request = msg_size == 44;
++		break;
++	case 3813: /* vm_machine_attribute */
++	case 4801: /* mach_vm_deallocate */
++	case 4804: /* mach_vm_read */
++	case 4815: /* mach_vm_region_recurse */
++	case 4816: /* mach_vm_region */
++	case 4818: /* mach_vm_purgable_control */
++	case 4819: /* mach_vm_page_info */
++		known_request = msg_size == 48;
+ 		break;
+-	case 3403: /* mach_ports_register, with one out-of-line port array */
++	case 4800: /* mach_vm_allocate */
++	case 4803: /* mach_vm_inherit */
++	case 4809: /* mach_vm_msync */
++	case 4810: /* mach_vm_behavior_set */
++		known_request = msg_size == 52;
++		break;
++	case 4802: /* mach_vm_protect */
++	case 4807: /* mach_vm_copy */
++	case 4808: /* mach_vm_read_overwrite */
++	case 4812: /* mach_vm_machine_attribute */
++		known_request = msg_size == 56;
++		break;
++	case 3419: /* semaphore_destroy */
+ 		request_bits |= MACH_MSGH_BITS_COMPLEX;
+-		known_request = descriptors == 1 &&
+-		    msg_size == request_prefix + sizeof(mach_msg_body_t) +
+-		    sizeof(mach_msg_ool_ports_descriptor32_t) + sizeof(mach_msg_type_number_t);
++		known_request = descriptors == 1 && msg_size == 40;
+ 		break;
+-	case 3410: /* task_set_special_port, with one inline port descriptor */
++	case 217: /* host_request_notification */
++	case 3214: /* mach_port_insert_right */
++	case 3403: /* mach_ports_register */
++	case 3410: /* task_set_special_port */
++	case 3611: /* thread_set_special_port */
+ 		request_bits |= MACH_MSGH_BITS_COMPLEX;
+-		known_request = descriptors == 1 &&
+-		    msg_size == request_prefix + sizeof(mach_msg_body_t) +
+-		    sizeof(mach_msg_user_port_descriptor_t) + sizeof(int32_t);
++		known_request = descriptors == 1 && msg_size == 52;
+ 		break;
+-	case 200: /* host_info */
+-		known_request = msg_size == request_prefix + 2 * sizeof(int32_t);
++	case 3807: /* vm_write */
++		request_bits |= MACH_MSGH_BITS_COMPLEX;
++		known_request = descriptors == 1 && msg_size == 56;
+ 		break;
+-	case 206: /* host_get_clock_service */
+-		known_request = msg_size == request_prefix + sizeof(int32_t);
++	case 203: /* mach_memory_object_memory_entry */
++	case 1002: /* clock_alarm */
++	case 3213: /* mach_port_request_notification */
++	case 3413: /* task_set_exception_ports */
++	case 3415: /* task_swap_exception_ports */
++	case 3613: /* thread_set_exception_ports */
++	case 3615: /* thread_swap_exception_ports */
++	case 3816: /* mach_make_memory_entry */
++	case 4806: /* mach_vm_write */
++		request_bits |= MACH_MSGH_BITS_COMPLEX;
++		known_request = descriptors == 1 && msg_size == 60;
+ 		break;
+-	case 3414: /* task_get_exception_ports */
+-		known_request = msg_size == request_prefix + sizeof(int32_t);
++	case 215: /* mach_memory_object_memory_entry_64 */
++		request_bits |= MACH_MSGH_BITS_COMPLEX;
++		known_request = descriptors == 1 && msg_size == 64;
+ 		break;
+-	case 3418: /* semaphore_create */
+-		known_request = msg_size == request_prefix + 2 * sizeof(int32_t);
++	case 3825: /* mach_make_memory_entry_64 */
++	case 4817: /* mach_make_memory_entry */
++		request_bits |= MACH_MSGH_BITS_COMPLEX;
++		known_request = descriptors == 1 && msg_size == 68;
++		break;
++	case 3814: /* vm_remap */
++		request_bits |= MACH_MSGH_BITS_COMPLEX;
++		known_request = descriptors == 1 && msg_size == 76;
++		break;
++	case 3812: /* vm_map */
++		request_bits |= MACH_MSGH_BITS_COMPLEX;
++		known_request = descriptors == 1 && msg_size == 84;
++		break;
++	case 3826: /* vm_map_64 */
++		request_bits |= MACH_MSGH_BITS_COMPLEX;
++		known_request = descriptors == 1 && msg_size == 88;
++		break;
++	case 4813: /* mach_vm_remap */
++		request_bits |= MACH_MSGH_BITS_COMPLEX;
++		known_request = descriptors == 1 && msg_size == 92;
++		break;
++	case 4811: /* mach_vm_map */
++		request_bits |= MACH_MSGH_BITS_COMPLEX;
++		known_request = descriptors == 1 && msg_size == 100;
++		break;
++	case 3218: /* mach_port_set_attributes, with four inline info words */
++		known_request = msg_size == request_prefix + 7 * sizeof(int32_t);
+ 		break;
+-	case 407: /* launchd post-fork ping with one inline port descriptor */
++	case 407: /* launchd post-fork ping, distinct from the legacy host_processors RPC */
++		if (!(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
++			known_id = false;
++			break;
++		}
+ 		request_bits |= MACH_MSGH_BITS_COMPLEX;
+ 		known_request = descriptors == 1 &&
+ 		    msg_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t);
+@@ -809,11 +936,11 @@ mach_msg_copyin_user_header(
+ 		}
+ 		destination = MACH64_SEND_MQ_CALL;
+ 		break;
+-	case 137000: /* launchd userspace MIG request with one inline argument */
++	case 137000: /* launchd internal handle_kqueue request */
+ 		known_request = msg_size == request_prefix + sizeof(int32_t);
+ 		destination = MACH64_SEND_MQ_CALL;
+ 		break;
+-	case 137100: /* MIG reply to launchd request 137000 */
++	case 137100: /* launchd internal handle_kqueue reply */
+ 		request_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+ 		known_request = msg_size == request_prefix + sizeof(kern_return_t);
+ 		destination = MACH64_SEND_MQ_CALL;
+@@ -822,22 +949,12 @@ mach_msg_copyin_user_header(
  		known_request = msg_size >= thread_policy_min_size &&
  		    msg_size <= thread_policy_min_size + 5 * sizeof(int32_t);
  		break;
-+	case 0xd4a:  /* task_threads, recognized by mach_msg_legacy_allowed() */
-+	case 0xd4d:  /* task_info */
-+	case 0xe13:  /* thread_get_state */
-+	case 0x12c4: /* mach_vm_read */
-+	case 0x12c8: /* mach_vm_read_overwrite */
-+		break;
 +	default:
 +		known_id = false;
 +		break;
  	}
  	const mach_msg_id_t request_id = user_base.header.msgh_id;
- 	const bool launchd_child_request = request_id == 3409 || /* task_get_special_port */
-@@ -831,7 +847,6 @@ mach_msg_copyin_user_header(
- 	    request_id == 3404 || /* mach_ports_lookup */
- 	    request_id == 407; /* launchd post-fork ping */
- 	int ios_init = 0;
+-	const bool launchd_child_request = request_id == 3409 || /* task_get_special_port */
+-	    request_id == 206 || /* host_get_clock_service */
+-	    request_id == 1000 || /* clock_get_time */
+-	    request_id == 3418 || /* semaphore_create */
+-	    request_id == 3404 || /* mach_ports_lookup */
+-	    request_id == 407; /* launchd post-fork ping */
+-	int ios_init = 0;
 -	task_t task = current_task();
- 	if (known_request &&
- 	    user_base.header.msgh_bits == request_bits &&
- 	    !task_has_64Bit_addr(task) &&
-@@ -845,6 +860,15 @@ mach_msg_copyin_user_header(
+-	if (known_request &&
+-	    user_base.header.msgh_bits == request_bits &&
+-	    !task_has_64Bit_addr(task) &&
+-	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
+-	    (task_pid(task) == 1 ||
+-	    (launchd_child_request && j7_armv7_launchd_child()))) {
++	if (legacy_armv7 && known_request && user_base.header.msgh_bits == request_bits) {
+ 		init_destination = destination;
+ 	}
+ #endif
+@@ -845,6 +962,13 @@ mach_msg_copyin_user_header(
  		/* Apply mach_msg2's destination check for the expected port type. */
  		*send_options |= MACH64_MACH_MSG2 | init_destination;
  	} else if (!mach_msg_legacy_allowed(&user_base.header)) {
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
-+		if (!known_id && !task_has_64Bit_addr(task) &&
-+		    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
-+		    (task_pid(task) == 1 || j7_armv7_launchd_child())) {
++		if (legacy_armv7 && !known_id) {
 +			printf("ARMv7 unknown Mach id=0x%x pid=%d\n",
 +			    (unsigned int)request_id, task_pid(task));
 +			return MACH_SEND_INVALID_OPTIONS;
@@ -419,7 +724,15 @@ index 3faec52..03ac6b7 100644
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
  		/*
  		 * this should be MACH_SEND_INVALID_OPTIONS,
-@@ -1320,6 +1344,11 @@ mach_msg2_trap(
+@@ -962,7 +1086,6 @@ mach_msg_trap_send(
+ 		if (mr == MACH_SEND_INVALID_RIGHT && user_header.msgh_id == 407 &&
+ 		    (option64 & (MACH64_MACH_MSG2 | MACH64_SEND_MQ_CALL)) ==
+ 		    (MACH64_MACH_MSG2 | MACH64_SEND_MQ_CALL) &&
+-		    !task_has_64Bit_addr(current_task()) && j7_armv7_launchd_child() &&
+ 		    desc_count == 1 &&
+ 		    msg_send_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t)) {
+ 			/* Re-read the legacy descriptor for diagnostics only. */
+@@ -1320,6 +1443,11 @@ mach_msg2_trap(
  			.msgh_voucher_port = (mach_port_name_t) (mv_id),
  			.msgh_id           = (mach_msg_id_t)    (mv_id >> 32),
  		};
@@ -431,3 +744,16 @@ index 3faec52..03ac6b7 100644
  
  		/*
  		 * if it's not to a message queue and user attempts to send aux data,
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+index bc11b9a..93b57e0 100644
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -1443,7 +1443,7 @@ mach_reply_port(
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	int ios_init = 0;
+-	if (task_pid(task) == 1 && !task_has_64Bit_addr(task) &&
++	if (!task_has_64Bit_addr(task) &&
+ 	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
+ 		/* Old MIG allocates its reply port through this trap. */
+ 		flags |= IPC_PORT_INIT_REPLY;
