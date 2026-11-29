@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/a5xelte_emmc.c b/bsd/dev/a5xelte_emmc.c
-index 56e9809..866e160 100644
+index 56e9809..6cbfbb2 100644
 --- a/bsd/dev/a5xelte_emmc.c
 +++ b/bsd/dev/a5xelte_emmc.c
 @@ -16,6 +16,7 @@
@@ -245,6 +245,15 @@ index 56e9809..866e160 100644
  		return 0;
  	default:
  		return ENOTTY;
+@@ -880,7 +1007,7 @@ emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ static int
+ emmc_psize(__unused dev_t dev)
+ {
+-	return emmc_ready ? (int)MIN(emmc_nsectors * 512u / emmc_secsize, INT_MAX) : -1;
++	return emmc_ready ? (int)emmc_secsize : -1;
+ }
+ 
+ static int
 @@ -923,7 +1050,7 @@ emmc_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
  		    bytes - offset), available);
  		const uint32_t run = (skip + count + 511u) / 512u;
