@@ -34,10 +34,10 @@ index 9b95fde..653f6b1 100644
  #define unix_syscall_kprintf(x...)      /* kprintf("unix_syscall: " x) */
  
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index b9facfc..76cb95a 100644
+index b9facfc..80f62bf 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -359,6 +359,63 @@ SYSCTL_INT(_security_mac, OID_AUTO, platform_exec_logging, CTLFLAG_RW, &platform
+@@ -359,6 +359,64 @@ SYSCTL_INT(_security_mac, OID_AUTO, platform_exec_logging, CTLFLAG_RW, &platform
  
  static os_log_t peLog = OS_LOG_DEFAULT;
  
@@ -66,7 +66,8 @@ index b9facfc..76cb95a 100644
 +	trace->pid = proc_getpid(p);
 +	strlcpy(trace->comm, p->p_comm, sizeof(trace->comm));
 +	trace->operation = operation;
-+	int path_error = copyinstr(path, trace->path, sizeof(trace->path), NULL);
++	vm_size_t copied_length;
++	int path_error = copyinstr(path, trace->path, sizeof(trace->path), &copied_length);
 +	if (path_error != 0) {
 +		strlcpy(trace->path, "<unavailable>", sizeof(trace->path));
 +	}
@@ -101,7 +102,7 @@ index b9facfc..76cb95a 100644
  struct exec_port_actions {
  	uint32_t portwatch_count;
  	uint32_t registered_count;
-@@ -2171,6 +2228,9 @@ cleanup_rosetta_fp:
+@@ -2171,6 +2229,9 @@ cleanup_rosetta_fp:
  	goto done;
  
  badtoolate:
@@ -111,7 +112,7 @@ index b9facfc..76cb95a 100644
  	/* Don't allow child process to execute any instructions */
  	if (!spawn) {
  		{
-@@ -3536,6 +3596,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -3536,6 +3597,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  	const bool legacy_armv7_spawn = !is_64 &&
  	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
  	    (proc_pid(ap) == 1 || j7_armv7_launchd_child());
@@ -119,7 +120,7 @@ index b9facfc..76cb95a 100644
  #endif
  	task_t old_task = current_task();
  	task_t new_task = NULL;
-@@ -3563,6 +3624,9 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -3563,6 +3625,9 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  		goto bad;
  	}
  	imgp = &__spawn_data->imgp;
@@ -129,7 +130,7 @@ index b9facfc..76cb95a 100644
  	vap = &__spawn_data->va;
  	origvap = &__spawn_data->origva;
  
-@@ -4773,10 +4837,20 @@ bad:
+@@ -4773,10 +4838,20 @@ bad:
  	}
  
  	if (exec_failure_reason && !spawn_no_exec) {
@@ -150,7 +151,7 @@ index b9facfc..76cb95a 100644
  	/* Return to both the parent and the child? */
  	if (imgp != NULL && spawn_no_exec) {
  		/*
-@@ -5105,6 +5179,9 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
+@@ -5105,6 +5180,9 @@ execve(proc_t p, struct execve_args *uap, int32_t *retval)
  static int
  execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
  {
@@ -160,7 +161,7 @@ index b9facfc..76cb95a 100644
  	struct image_params *imgp = NULL;
  	struct vnode_attr *vap = NULL;
  	struct vnode_attr *origvap = NULL;
-@@ -5132,6 +5209,9 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
+@@ -5132,6 +5210,9 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
  		goto exit_with_error;
  	}
  	imgp = &__execve_data->imgp;
@@ -170,7 +171,7 @@ index b9facfc..76cb95a 100644
  	vap = &__execve_data->va;
  	origvap = &__execve_data->origva;
  
-@@ -5353,6 +5433,13 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
+@@ -5353,6 +5434,13 @@ execve_with_platform(proc_t p, struct __mac_execve_args *uap, uint32_t platform)
  
  exit_with_error:
  
@@ -184,7 +185,7 @@ index b9facfc..76cb95a 100644
  	/* terminate the new task it if exec failed  */
  	if (new_task != NULL && task_is_exec_copy(new_task)) {
  		task_terminate_internal(new_task);
-@@ -7786,6 +7873,9 @@ done:
+@@ -7786,6 +7874,9 @@ done:
  		if (!unexpected_failure) {
  			proc_csflags_set(p, CS_KILLED);
  		}
