@@ -441,19 +441,27 @@ index dd36465..8cf2d78 100644
  
  /*
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 3faec52..4600c01 100644
+index 3faec52..0e41140 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -119,7 +119,7 @@
+@@ -119,7 +119,15 @@
  #include <libkern/coreanalytics/coreanalytics.h>
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
 -extern bool j7_armv7_launchd_child(void);
 +extern void j7_trace_mach_send(mach_msg_id_t id);
++
++static bool
++j7_mach_legacy_abi(task_t task)
++{
++	int ios_init = 0;
++	return !task_has_64Bit_addr(task) &&
++	       PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++}
  #endif
  
  #ifndef offsetof
-@@ -742,57 +742,184 @@ mach_msg_copyin_user_header(
+@@ -742,57 +750,182 @@ mach_msg_copyin_user_header(
  
  	mach_msg_option64_t init_destination = 0;
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
@@ -463,9 +471,7 @@ index 3faec52..4600c01 100644
 +		j7_trace_mach_send(user_base.header.msgh_id);
 +	}
 +
-+	int ios_init = 0;
-+	const bool legacy_armv7 = !task_has_64Bit_addr(task) &&
-+	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++	const bool legacy_armv7 = j7_mach_legacy_abi(task);
 +
 +	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
@@ -523,7 +529,8 @@ index 3faec52..4600c01 100644
 +	case 3614: /* thread_get_exception_ports */
 +	case 3817: /* vm_map_page_query */
 +		known_request = msg_size == 36;
-+		break;
+ 		break;
+-	case 3403: /* mach_ports_register, with one out-of-line port array */
 +	case 200: /* host_info */
 +	case 216: /* host_statistics */
 +	case 219: /* host_statistics64 */
@@ -571,8 +578,7 @@ index 3faec52..4600c01 100644
 +	case 4818: /* mach_vm_purgable_control */
 +	case 4819: /* mach_vm_page_info */
 +		known_request = msg_size == 48;
- 		break;
--	case 3403: /* mach_ports_register, with one out-of-line port array */
++		break;
 +	case 4800: /* mach_vm_allocate */
 +	case 4803: /* mach_vm_inherit */
 +	case 4809: /* mach_vm_msync */
@@ -652,15 +658,15 @@ index 3faec52..4600c01 100644
 +	case 4813: /* mach_vm_remap */
 +		request_bits |= MACH_MSGH_BITS_COMPLEX;
 +		known_request = descriptors == 1 && msg_size == 92;
-+		break;
+ 		break;
+-	case 407: /* launchd post-fork ping with one inline port descriptor */
 +	case 4811: /* mach_vm_map */
 +		request_bits |= MACH_MSGH_BITS_COMPLEX;
 +		known_request = descriptors == 1 && msg_size == 100;
 +		break;
 +	case 3218: /* mach_port_set_attributes, with four inline info words */
 +		known_request = msg_size == request_prefix + 7 * sizeof(int32_t);
- 		break;
--	case 407: /* launchd post-fork ping with one inline port descriptor */
++		break;
 +	case 407: /* launchd post-fork ping, distinct from the legacy host_processors RPC */
 +		if (!(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
 +			known_id = false;
@@ -669,7 +675,7 @@ index 3faec52..4600c01 100644
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 &&
  		    msg_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t);
-@@ -809,11 +936,11 @@ mach_msg_copyin_user_header(
+@@ -809,11 +942,11 @@ mach_msg_copyin_user_header(
  		}
  		destination = MACH64_SEND_MQ_CALL;
  		break;
@@ -683,7 +689,7 @@ index 3faec52..4600c01 100644
  		request_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
  		known_request = msg_size == request_prefix + sizeof(kern_return_t);
  		destination = MACH64_SEND_MQ_CALL;
-@@ -822,22 +949,12 @@ mach_msg_copyin_user_header(
+@@ -822,22 +955,12 @@ mach_msg_copyin_user_header(
  		known_request = msg_size >= thread_policy_min_size &&
  		    msg_size <= thread_policy_min_size + 5 * sizeof(int32_t);
  		break;
@@ -710,7 +716,7 @@ index 3faec52..4600c01 100644
  		init_destination = destination;
  	}
  #endif
-@@ -845,6 +962,13 @@ mach_msg_copyin_user_header(
+@@ -845,6 +968,13 @@ mach_msg_copyin_user_header(
  		/* Apply mach_msg2's destination check for the expected port type. */
  		*send_options |= MACH64_MACH_MSG2 | init_destination;
  	} else if (!mach_msg_legacy_allowed(&user_base.header)) {
@@ -724,15 +730,19 @@ index 3faec52..4600c01 100644
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
  		/*
  		 * this should be MACH_SEND_INVALID_OPTIONS,
-@@ -962,7 +1086,6 @@ mach_msg_trap_send(
+@@ -962,9 +1092,9 @@ mach_msg_trap_send(
  		if (mr == MACH_SEND_INVALID_RIGHT && user_header.msgh_id == 407 &&
  		    (option64 & (MACH64_MACH_MSG2 | MACH64_SEND_MQ_CALL)) ==
  		    (MACH64_MACH_MSG2 | MACH64_SEND_MQ_CALL) &&
 -		    !task_has_64Bit_addr(current_task()) && j7_armv7_launchd_child() &&
  		    desc_count == 1 &&
- 		    msg_send_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t)) {
+-		    msg_send_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t)) {
++		    msg_send_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t) &&
++		    j7_mach_legacy_abi(current_task())) {
  			/* Re-read the legacy descriptor for diagnostics only. */
-@@ -1320,6 +1443,11 @@ mach_msg2_trap(
+ 			mach_msg_user_port_descriptor_t descriptor;
+ 			if (copyinmsg(msg_addr + sizeof(mach_msg_user_base_t),
+@@ -1320,6 +1450,11 @@ mach_msg2_trap(
  			.msgh_voucher_port = (mach_port_name_t) (mv_id),
  			.msgh_id           = (mach_msg_id_t)    (mv_id >> 32),
  		};
