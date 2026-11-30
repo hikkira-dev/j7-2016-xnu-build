@@ -813,10 +813,10 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..06c2475 100644
+index 17300d9..ded4baa 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -793,6 +793,19 @@ mach_msg_copyin_user_header(
+@@ -793,6 +793,18 @@ mach_msg_copyin_user_header(
  	}
  
  	const bool legacy_armv7 = j7_mach_legacy_abi(task);
@@ -824,9 +824,8 @@ index 17300d9..06c2475 100644
 +	    strcmp(proc_name_address(current_proc()), "notifyd") == 0) {
 +		static const char service[] = "com.apple.system.notification_center";
 +		char name[sizeof(service)];
-+		const size_t name_offset = sizeof(mach_msg_user_header_t) +
-+		    sizeof(NDR_record_t) + 2 * sizeof(uint32_t);
-+		if (msg_size >= name_offset + sizeof(name) &&
++		const size_t name_offset = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
++		if (msg_size == 168 && descriptors == 0 &&
 +		    copyinmsg(msg_addr + name_offset, name, sizeof(name)) == 0 &&
 +		    memcmp(name, service, sizeof(name)) == 0) {
 +			printf("J7 notifyd: Mach check-in request pid=%d id=0x192 service=%s\n",
@@ -836,7 +835,7 @@ index 17300d9..06c2475 100644
  
  	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
-@@ -955,6 +968,10 @@ mach_msg_copyin_user_header(
+@@ -955,6 +967,10 @@ mach_msg_copyin_user_header(
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 && msg_size == 100;
  		break;
