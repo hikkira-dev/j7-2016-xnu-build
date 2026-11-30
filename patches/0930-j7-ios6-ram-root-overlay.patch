@@ -985,7 +985,7 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..9c641bf 100644
+index 17300d9..8d8364d 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -129,6 +129,88 @@ j7_mach_legacy_abi(task_t task)
@@ -1099,7 +1099,7 @@ index 17300d9..9c641bf 100644
  
  	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
-@@ -955,6 +1052,11 @@ mach_msg_copyin_user_header(
+@@ -955,13 +1052,27 @@ mach_msg_copyin_user_header(
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 && msg_size == 100;
  		break;
@@ -1111,7 +1111,25 @@ index 17300d9..9c641bf 100644
  	case 2809: /* io_registry_entry_from_path, inline io_string_t[512] */
  		known_request = msg_size >= 40 && msg_size <= 552;
  		known_id = known_request && user_base.header.msgh_bits == request_bits;
-@@ -1006,6 +1108,12 @@ mach_msg_copyin_user_header(
+ 		break;
+-	case 3218: /* mach_port_set_attributes, with four inline info words */
+-		known_request = msg_size == request_prefix + 7 * sizeof(int32_t);
++	case 3218: { /* mach_port_set_attributes, with variable inline port_info */
++		/* NDR, port name and flavor precede the 32-bit count. */
++		const mach_msg_size_t count_offset = request_prefix + 2 * sizeof(uint32_t);
++		mach_msg_type_number_t count;
++		const mach_msg_size_t fixed_size = count_offset + sizeof(count);
++		const mach_msg_type_number_t max_count = 17; /* Native mach_port_info_t limit. */
++		known_request = legacy_armv7 && user_base.header.msgh_bits == request_bits &&
++		    msg_size >= fixed_size && msg_size <= fixed_size + max_count * sizeof(integer_t) &&
++		    copyinmsg(msg_addr + count_offset, (char *)&count, sizeof(count)) == 0 &&
++		    count <= max_count && msg_size == fixed_size + count * sizeof(integer_t);
+ 		break;
++	}
+ 	case 407: /* launchd post-fork ping, distinct from the legacy host_processors RPC */
+ 		if (!(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
+ 			known_id = false;
+@@ -1006,6 +1117,12 @@ mach_msg_copyin_user_header(
  			init_destination = MACH64_SEND_MQ_CALL;
  		} else if (known_request && user_base.header.msgh_bits == request_bits) {
  			init_destination = destination;
