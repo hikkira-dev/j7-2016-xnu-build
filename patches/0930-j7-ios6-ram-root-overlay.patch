@@ -978,7 +978,7 @@ index 17300d9..2ea3e42 100644
 +	if (header->msgh_id == 0x21a && size == 52 && descriptors == 1 &&
 +	    header->msgh_bits == (reply | MACH_MSGH_BITS_COMPLEX)) {
 +		mach_msg_ool_ports_descriptor32_t ports;
-+		return copyinmsg(msg_addr + sizeof(mach_msg_user_base_t), &ports,
++		return copyinmsg(msg_addr + sizeof(mach_msg_user_base_t), (char *)&ports,
 +		           sizeof(ports)) == 0 && ports.type == MACH_MSG_OOL_PORTS_DESCRIPTOR;
 +	}
 +	return false;
