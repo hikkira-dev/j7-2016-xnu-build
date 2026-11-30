@@ -985,10 +985,10 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..7016b36 100644
+index 17300d9..20a29b7 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -130,12 +130,116 @@ j7_mach_legacy_abi(task_t task)
+@@ -130,12 +130,128 @@ j7_mach_legacy_abi(task_t task)
  }
  
  static bool
@@ -1093,6 +1093,18 @@ index 17300d9..7016b36 100644
 +		           sizeof(port)) == 0 && port.type == MACH_MSG_PORT_DESCRIPTOR &&
 +		       port.disposition == MACH_MSG_TYPE_MOVE_RECEIVE;
 +	}
++	if (id == 0x200) { /* getsocket has only inline replies */
++		return false;
++	}
++	if (id == 0x21a) { /* One 32-bit out-of-line port array. */
++		mach_msg_ool_ports_descriptor32_t ports;
++		return size == 52 && descriptors == 1 &&
++		       copyinmsg(msg_addr + sizeof(mach_msg_user_base_t), (char *)&ports,
++		           sizeof(ports)) == 0 && ports.type == MACH_MSG_OOL_PORTS_DESCRIPTOR;
++	}
++
++	printf("J7 vproc reply: unverified id=0x%x bits=0x%x size=%u desc=%u\n",
++	    id, header->msgh_bits, size, descriptors);
 +	/* Native IPC validates and copies in the descriptor array and its rights. */
 +	return true;
 +}
@@ -1107,7 +1119,7 @@ index 17300d9..7016b36 100644
  
  	/* 10B329 liblaunch wire layouts. Some IDs overlap the host_priv subsystem. */
  	switch (header->msgh_id) {
-@@ -150,17 +254,6 @@ j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
+@@ -150,17 +266,6 @@ j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
  	case 420: /* vproc_swap_complex, with one out-of-line descriptor */
  		return header->msgh_bits == (request | MACH_MSGH_BITS_COMPLEX) &&
  		       descriptors == 1 && size == 60;
@@ -1125,7 +1137,7 @@ index 17300d9..7016b36 100644
  	default:
  		return false;
  	}
-@@ -793,6 +886,21 @@ mach_msg_copyin_user_header(
+@@ -793,6 +898,21 @@ mach_msg_copyin_user_header(
  	}
  
  	const bool legacy_armv7 = j7_mach_legacy_abi(task);
@@ -1147,7 +1159,7 @@ index 17300d9..7016b36 100644
  
  	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
-@@ -955,13 +1063,27 @@ mach_msg_copyin_user_header(
+@@ -955,13 +1075,27 @@ mach_msg_copyin_user_header(
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 && msg_size == 100;
  		break;
@@ -1177,7 +1189,7 @@ index 17300d9..7016b36 100644
  	case 407: /* launchd post-fork ping, distinct from the legacy host_processors RPC */
  		if (!(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
  			known_id = false;
-@@ -972,17 +1094,6 @@ mach_msg_copyin_user_header(
+@@ -972,17 +1106,6 @@ mach_msg_copyin_user_header(
  		    msg_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t);
  		destination = MACH64_SEND_MQ_CALL;
  		break;
@@ -1195,7 +1207,7 @@ index 17300d9..7016b36 100644
  	case 137000: /* launchd internal handle_kqueue request */
  		known_request = msg_size == request_prefix + sizeof(int32_t);
  		destination = MACH64_SEND_MQ_CALL;
-@@ -1002,10 +1113,15 @@ mach_msg_copyin_user_header(
+@@ -1002,10 +1125,15 @@ mach_msg_copyin_user_header(
  	}
  	const mach_msg_id_t request_id = user_base.header.msgh_id;
  	if (legacy_armv7) {
