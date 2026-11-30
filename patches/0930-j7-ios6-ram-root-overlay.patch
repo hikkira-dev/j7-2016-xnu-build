@@ -328,7 +328,7 @@ index 56e9809..fae4248 100644
  		devfs_make_node(makedev(cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
  		emmc_ready = true;
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 9087a0c..ef0a16b 100644
+index 9087a0c..cdac638 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -30,6 +30,21 @@
@@ -821,11 +821,19 @@ index 9087a0c..ef0a16b 100644
  #endif
  	AUDIT_SYSCALL_ENTER(code, proc, uthread);
  	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
-@@ -230,6 +699,9 @@ unix_syscall(
+@@ -230,6 +699,17 @@ unix_syscall(
  		printf("ARMv7 PID%d pthread: syscall=%u error=%d result=%x\n",
  		    pid, (unsigned int)code, error, (unsigned int)uthread->uu_rval[0]);
  	}
 +	if (is_saved_state32(state) && pid >= 1) {
++		if (code == SYS___mac_syscall && j7_job_trace_enabled()) {
++			char policy[32];
++			int policy_error = copyinstr((user_addr_t)uthread->uu_arg[0],
++			    policy, sizeof(policy), NULL);
++			printf("J7 mac_syscall: pid=%d policy=%s name_copy=%d call=%d rc=%d errno=%d\n",
++			    pid, policy_error == 0 ? policy : "-", policy_error,
++			    (int)uthread->uu_arg[1], error == 0 ? uthread->uu_rval[0] : -1, error);
++		}
 +		j7_trace_job_syscall(proc, code, uthread, error);
 +	}
  #endif
@@ -1115,3 +1123,45 @@ index 17300d9..9c641bf 100644
  		}
  	}
  #endif
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 5add84e..eabd82a 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -27,6 +27,9 @@
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <pexpert/pexpert.h>
++#endif
+ #include <sys/codesign.h>
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+@@ -294,6 +297,27 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		proc_name(proc_pid(p), name, sizeof(name));
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	int ios_init = 0;
++	if (call == 2 && !proc_is64bit(p) &&
++	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++		/*
++		 * 10B329 SANDBOX_CHECK passes a 32-bit output pointer in a
++		 * zero-extended 64-bit slot. libc reads a 64-bit decision
++		 * after syscall success. This stand-in has no policy to enforce.
++		 */
++		uint64_t result_address;
++		const uint64_t decision = 0;
++		int error = copyin(arg, &result_address, sizeof(result_address));
++		if (error != 0) {
++			return error;
++		}
++		if (result_address > UINT32_MAX) {
++			return EFAULT;
++		}
++		return copyout(&decision, (user_addr_t)result_address, sizeof(decision));
++	}
++#endif
+ 	switch (call) {
+ 	case 4:         /* container path (audit token / pid) */
+ 	case 5:         /* extension issue */
