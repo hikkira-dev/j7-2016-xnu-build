@@ -985,14 +985,14 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..8d8364d 100644
+index 17300d9..7016b36 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -129,6 +129,88 @@ j7_mach_legacy_abi(task_t task)
- 	       PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
+@@ -130,12 +130,116 @@ j7_mach_legacy_abi(task_t task)
  }
  
-+static bool
+ static bool
+-j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
 +j7_vproc_request_id(mach_msg_id_t id)
 +{
 +	/* Populated slots in the 10B329 launchd dispatcher. */
@@ -1055,29 +1055,77 @@ index 17300d9..8d8364d 100644
 +}
 +
 +static bool
-+j7_vproc_reply(const mach_msg_user_header_t *header, mach_msg_size_t size,
-+    mach_msg_size_t descriptors, vm_map_address_t msg_addr)
++j7_vproc_reply(task_t task, const mach_msg_user_header_t *header,
++    mach_msg_size_t size, mach_msg_size_t descriptors, vm_map_address_t msg_addr)
 +{
++	const mach_msg_id_t id = header->msgh_id;
 +	const mach_msg_bits_t reply = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
-+	if (header->msgh_id != 0x200 && header->msgh_id != 0x21a) {
++	const mach_msg_size_t mig_reply_size = sizeof(mach_msg_user_header_t) +
++	    sizeof(NDR_record_t) + sizeof(kern_return_t);
++
++	if (task_pid(task) != 1 || id < 0x1f4 || id > 0x21a ||
++	    !j7_vproc_request_id(id - 100)) {
 +		return false;
 +	}
 +	if (header->msgh_bits == reply && descriptors == 0) {
-+		return size == 36 || (header->msgh_id == 0x200 && size == 164);
++		if (size == mig_reply_size) {
++			return true;
++		}
++		switch (id) {
++		case 0x200: /* getsocket: inline name_t */
++			return size == mig_reply_size + 128;
++		case 0x204: /* swap_integer: int64_t */
++			return size == mig_reply_size + sizeof(int64_t);
++		case 0x20b: /* kickstart: pid_t */
++		case 0x210: /* pid_is_managed: boolean_t */
++			return size == mig_reply_size + sizeof(int32_t);
++		default:
++			return false;
++		}
 +	}
-+	if (header->msgh_id == 0x21a && size == 52 && descriptors == 1 &&
-+	    header->msgh_bits == (reply | MACH_MSGH_BITS_COMPLEX)) {
-+		mach_msg_ool_ports_descriptor32_t ports;
-+		return copyinmsg(msg_addr + sizeof(mach_msg_user_base_t), (char *)&ports,
-+		           sizeof(ports)) == 0 && ports.type == MACH_MSG_OOL_PORTS_DESCRIPTOR;
++	if (header->msgh_bits != (reply | MACH_MSGH_BITS_COMPLEX) || descriptors == 0) {
++		return false;
 +	}
-+	return false;
++	if (id == 0x1f6) { /* check_in2: receive right followed by NDR and UUID */
++		mach_msg_user_port_descriptor_t port;
++		return size == 64 && descriptors == 1 &&
++		       copyinmsg(msg_addr + sizeof(mach_msg_user_base_t), (char *)&port,
++		           sizeof(port)) == 0 && port.type == MACH_MSG_PORT_DESCRIPTOR &&
++		       port.disposition == MACH_MSG_TYPE_MOVE_RECEIVE;
++	}
++	/* Native IPC validates and copies in the descriptor array and its rights. */
++	return true;
 +}
 +
- static bool
- j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
++static bool
++j7_bootstrap_queue_request(const mach_msg_user_header_t *header,
      mach_msg_size_t size, mach_msg_size_t descriptors)
-@@ -793,6 +875,21 @@ mach_msg_copyin_user_header(
+ {
+ 	const mach_msg_bits_t request = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+ 	    MACH_MSG_TYPE_MAKE_SEND_ONCE);
+-	const mach_msg_bits_t reply = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+ 
+ 	/* 10B329 liblaunch wire layouts. Some IDs overlap the host_priv subsystem. */
+ 	switch (header->msgh_id) {
+@@ -150,17 +254,6 @@ j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
+ 	case 420: /* vproc_swap_complex, with one out-of-line descriptor */
+ 		return header->msgh_bits == (request | MACH_MSGH_BITS_COMPLEX) &&
+ 		       descriptors == 1 && size == 60;
+-	case 504: /* bootstrap_look_up2 reply */
+-	case 506: /* bootstrap_parent reply */
+-	case 520: /* vproc_swap_complex reply */
+-		if (header->msgh_bits == (reply | MACH_MSGH_BITS_COMPLEX)) {
+-			return descriptors == 1 && size == (header->msgh_id == 520 ? 52 : 40);
+-		}
+-		return header->msgh_bits == reply && size == 36; /* MIG error */
+-	case 516: /* vproc_swap_integer reply */
+-		return header->msgh_bits == reply && (size == 44 || size == 36);
+-	case 517: /* vproc_log reply */
+-		return header->msgh_bits == reply && size == 36;
+ 	default:
+ 		return false;
+ 	}
+@@ -793,6 +886,21 @@ mach_msg_copyin_user_header(
  	}
  
  	const bool legacy_armv7 = j7_mach_legacy_abi(task);
@@ -1099,7 +1147,7 @@ index 17300d9..8d8364d 100644
  
  	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
-@@ -955,13 +1052,27 @@ mach_msg_copyin_user_header(
+@@ -955,13 +1063,27 @@ mach_msg_copyin_user_header(
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 && msg_size == 100;
  		break;
@@ -1129,15 +1177,37 @@ index 17300d9..8d8364d 100644
  	case 407: /* launchd post-fork ping, distinct from the legacy host_processors RPC */
  		if (!(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
  			known_id = false;
-@@ -1006,6 +1117,12 @@ mach_msg_copyin_user_header(
+@@ -972,17 +1094,6 @@ mach_msg_copyin_user_header(
+ 		    msg_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t);
+ 		destination = MACH64_SEND_MQ_CALL;
+ 		break;
+-	case 507: /* post-fork ping reply, with a port or a MIG error */
+-		request_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+-		if (user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) {
+-			request_bits |= MACH_MSGH_BITS_COMPLEX;
+-			known_request = descriptors == 1 &&
+-			    msg_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t);
+-		} else {
+-			known_request = msg_size == request_prefix + sizeof(kern_return_t);
+-		}
+-		destination = MACH64_SEND_MQ_CALL;
+-		break;
+ 	case 137000: /* launchd internal handle_kqueue request */
+ 		known_request = msg_size == request_prefix + sizeof(int32_t);
+ 		destination = MACH64_SEND_MQ_CALL;
+@@ -1002,10 +1113,15 @@ mach_msg_copyin_user_header(
+ 	}
+ 	const mach_msg_id_t request_id = user_base.header.msgh_id;
+ 	if (legacy_armv7) {
+-		if (j7_bootstrap_queue_message(&user_base.header, msg_size, descriptors)) {
++		if (j7_bootstrap_queue_request(&user_base.header, msg_size, descriptors)) {
  			init_destination = MACH64_SEND_MQ_CALL;
  		} else if (known_request && user_base.header.msgh_bits == request_bits) {
  			init_destination = destination;
 +		} else if (!known_id &&
 +		    ((j7_vproc_request_id(request_id) &&
 +		    j7_vproc_destination(task, user_base.header.msgh_remote_port)) ||
-+		    (task_pid(task) == 1 &&
-+		    j7_vproc_reply(&user_base.header, msg_size, descriptors, msg_addr)))) {
++		    j7_vproc_reply(task, &user_base.header, msg_size, descriptors, msg_addr))) {
 +			init_destination = MACH64_SEND_MQ_CALL;
  		}
  	}
