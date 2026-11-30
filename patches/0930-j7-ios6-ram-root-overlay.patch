@@ -328,15 +328,18 @@ index 56e9809..fae4248 100644
  		devfs_make_node(makedev(cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
  		emmc_ready = true;
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 9087a0c..2d983c0 100644
+index 9087a0c..bc2145e 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -30,6 +30,18 @@
+@@ -30,6 +30,21 @@
  #include <sys/kauth.h>
  #include <sys/bitstring.h>
  
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <sys/domain.h>
++#include <sys/protosw.h>
 +#include <sys/socket.h>
++#include <sys/socketvar.h>
 +#include <sys/un.h>
 +#include <sys/uio_internal.h>
 +#include <sys/file.h>
@@ -350,7 +353,7 @@ index 9087a0c..2d983c0 100644
  #include <security/audit/audit.h>
  
  #if CONFIG_MACF
-@@ -46,6 +58,307 @@ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * p
+@@ -46,6 +61,399 @@ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * p
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
  extern void j7_trace_bsd_syscall(proc_t p, unsigned int code);
@@ -555,12 +558,104 @@ index 9087a0c..2d983c0 100644
 +	}
 +}
 +static void
++j7_trace_launch_socket(proc_t proc, unsigned int code, uthread_t thread, int error)
++{
++	const int pid = proc_pid(proc);
++	const bool server = pid == 1 && strcmp(proc->p_comm, "launchd") == 0;
++	const bool client = strcmp(proc->p_comm, "launchctl") == 0 ||
++	    strcmp(proc->p_comm, "notifyd") == 0;
++	if (!server && !client) {
++		return;
++	}
++
++	const int result = error == 0 ? thread->uu_rval[0] : -1;
++	int fd = (int)thread->uu_arg[0];
++	int family = -1;
++	int type = -1;
++	char path[sizeof(((struct sockaddr_un *)0)->sun_path) + 1] = "-";
++	socklen_t length = 0;
++	switch (code) {
++	case SYS_socket:
++		family = (int)thread->uu_arg[0];
++		type = (int)thread->uu_arg[1];
++		fd = result;
++		break;
++	case SYS_mkdir: {
++		size_t copied = 0;
++		if (server && copyinstr((user_addr_t)thread->uu_arg[0],
++		    path, sizeof(path), &copied) == 0 &&
++		    (strncmp(path, "/var/tmp", sizeof("/var/tmp") - 1) == 0 ||
++		    strncmp(path, "/private/var/tmp", sizeof("/private/var/tmp") - 1) == 0)) {
++			printf("J7 socket: pid=%d mkdir err=%d rc=%d path=%s\n", pid, error, result, path);
++		}
++		return;
++	}
++	case SYS_bind:
++	case SYS_listen:
++	case SYS_accept:
++	case SYS_accept_nocancel:
++	case SYS_getsockname:
++		if (!server) {
++			return;
++		}
++		if (code == SYS_bind) {
++			length = (socklen_t)thread->uu_arg[2];
++		} else if (code != SYS_listen && error == 0 && thread->uu_arg[2] != 0) {
++			(void)copyin((user_addr_t)thread->uu_arg[2], &length, sizeof(length));
++		}
++		break;
++	case SYS_connect:
++	case SYS_connect_nocancel:
++		if (!client) {
++			return;
++		}
++		length = (socklen_t)thread->uu_arg[2];
++		break;
++	case SYS_sendmsg:
++	case SYS_sendmsg_nocancel:
++	case SYS_recvmsg:
++	case SYS_recvmsg_nocancel:
++	case SYS_getsockopt:
++		if (!client) {
++			return;
++		}
++		break;
++	default:
++		return;
++	}
++
++	if (code != SYS_socket) {
++		struct fileproc *fp;
++		if (fp_get_ftype(proc, fd, DTYPE_SOCKET, ENOTSOCK, &fp) == 0) {
++			struct socket *so = (struct socket *)fp_get_data(fp);
++			family = so->so_proto->pr_domain->dom_family;
++			type = so->so_type;
++			fp_drop(proc, fd, fp, 0);
++		}
++	}
++	if (length >= offsetof(struct sockaddr_un, sun_path) && thread->uu_arg[1] != 0) {
++		struct sockaddr_un address = {0};
++		size_t bytes = MIN((size_t)length, sizeof(address));
++		if (copyin((user_addr_t)thread->uu_arg[1], &address, bytes) == 0 &&
++		    address.sun_family == AF_UNIX) {
++			size_t path_bytes = bytes - offsetof(struct sockaddr_un, sun_path);
++			memcpy(path, address.sun_path, path_bytes);
++			path[path_bytes] = '\0';
++		}
++	}
++	printf("J7 socket: pid=%d sc=%u fd=%d af=%d type=%d err=%d rc=%d path=%s\n",
++	    pid, code, fd, family, type, error, result, path);
++}
++static void
 +j7_trace_job_syscall(proc_t proc, unsigned int code, uthread_t thread, int error)
 +{
 +	int ios_init = 0, enabled = 0, stat_trace = 0;
-+	if (proc_pid(proc) < 2 ||
-+	    !PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) || ios_init != 1 ||
++	if (!PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) || ios_init != 1 ||
 +	    !PE_parse_boot_argn("j7jobtrace", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	j7_trace_launch_socket(proc, code, thread, error);
++	if (proc_pid(proc) < 2) {
 +		return;
 +	}
 +	if (strcmp(proc->p_comm, "notifyd") == 0) {
@@ -658,11 +753,11 @@ index 9087a0c..2d983c0 100644
  #endif
  
  static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
-@@ -230,6 +543,9 @@ unix_syscall(
+@@ -230,6 +638,9 @@ unix_syscall(
  		printf("ARMv7 PID%d pthread: syscall=%u error=%d result=%x\n",
  		    pid, (unsigned int)code, error, (unsigned int)uthread->uu_rval[0]);
  	}
-+	if (is_saved_state32(state) && pid >= 2) {
++	if (is_saved_state32(state) && pid >= 1) {
 +		j7_trace_job_syscall(proc, code, uthread, error);
 +	}
  #endif
