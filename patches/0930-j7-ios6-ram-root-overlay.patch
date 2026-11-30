@@ -328,7 +328,7 @@ index 56e9809..fae4248 100644
  		devfs_make_node(makedev(cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
  		emmc_ready = true;
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 9087a0c..bc2145e 100644
+index 9087a0c..b98858a 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -30,6 +30,21 @@
@@ -353,7 +353,7 @@ index 9087a0c..bc2145e 100644
  #include <security/audit/audit.h>
  
  #if CONFIG_MACF
-@@ -46,6 +61,399 @@ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * p
+@@ -46,6 +61,412 @@ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * p
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
  extern void j7_trace_bsd_syscall(proc_t p, unsigned int code);
@@ -574,6 +574,7 @@ index 9087a0c..bc2145e 100644
 +	int type = -1;
 +	char path[sizeof(((struct sockaddr_un *)0)->sun_path) + 1] = "-";
 +	socklen_t length = 0;
++	user_addr_t address_ptr = (user_addr_t)thread->uu_arg[1];
 +	switch (code) {
 +	case SYS_socket:
 +		family = (int)thread->uu_arg[0];
@@ -614,7 +615,19 @@ index 9087a0c..bc2145e 100644
 +	case SYS_sendmsg:
 +	case SYS_sendmsg_nocancel:
 +	case SYS_recvmsg:
-+	case SYS_recvmsg_nocancel:
++	case SYS_recvmsg_nocancel: {
++		if (!client) {
++			return;
++		}
++		const bool receive = code == SYS_recvmsg || code == SYS_recvmsg_nocancel;
++		struct user32_msghdr message;
++		if ((!receive || error == 0) &&
++		    copyin(address_ptr, &message, sizeof(message)) == 0) {
++			address_ptr = CAST_USER_ADDR_T(message.msg_name);
++			length = message.msg_namelen;
++		}
++		break;
++	}
 +	case SYS_getsockopt:
 +		if (!client) {
 +			return;
@@ -633,10 +646,10 @@ index 9087a0c..bc2145e 100644
 +			fp_drop(proc, fd, fp, 0);
 +		}
 +	}
-+	if (length >= offsetof(struct sockaddr_un, sun_path) && thread->uu_arg[1] != 0) {
++	if (length >= offsetof(struct sockaddr_un, sun_path) && address_ptr != 0) {
 +		struct sockaddr_un address = {0};
 +		size_t bytes = MIN((size_t)length, sizeof(address));
-+		if (copyin((user_addr_t)thread->uu_arg[1], &address, bytes) == 0 &&
++		if (copyin(address_ptr, &address, bytes) == 0 &&
 +		    address.sun_family == AF_UNIX) {
 +			size_t path_bytes = bytes - offsetof(struct sockaddr_un, sun_path);
 +			memcpy(path, address.sun_path, path_bytes);
@@ -753,7 +766,7 @@ index 9087a0c..bc2145e 100644
  #endif
  
  static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
-@@ -230,6 +638,9 @@ unix_syscall(
+@@ -230,6 +651,9 @@ unix_syscall(
  		printf("ARMv7 PID%d pthread: syscall=%u error=%d result=%x\n",
  		    pid, (unsigned int)code, error, (unsigned int)uthread->uu_rval[0]);
  	}
@@ -908,10 +921,73 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..ded4baa 100644
+index 17300d9..2ea3e42 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -793,6 +793,18 @@ mach_msg_copyin_user_header(
+@@ -129,6 +129,62 @@ j7_mach_legacy_abi(task_t task)
+ 	       PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
+ }
+ 
++static bool
++j7_vproc_request_id(mach_msg_id_t id)
++{
++	/* Populated slots in the 10B329 launchd dispatcher. */
++	return (id >= 0x190 && id <= 0x199) ||
++	       (id >= 0x19b && id <= 0x19c) ||
++	       (id >= 0x1a0 && id <= 0x1a7) ||
++	       (id >= 0x1a9 && id <= 0x1aa) ||
++	       (id >= 0x1ac && id <= 0x1af) ||
++	       (id >= 0x1b3 && id <= 0x1b6);
++}
++
++static bool
++j7_vproc_destination(task_t task, mach_port_name_t name)
++{
++	ipc_port_t port;
++	if (ipc_port_translate_send(task->itk_space, name, &port) != KERN_SUCCESS) {
++		return false;
++	}
++
++	/*
++	 * This development kernel enables the iOS 6 ABI only with j7iosinit=1.
++	 * This is a best-effort snapshot: the receive right or the name can
++	 * change after unlocking. Native copyin still checks rights and port type.
++	 * The research setup assumes no external attacker.
++	 */
++	bool launchd = false;
++	if (ip_kotype(port) == IKOT_NONE && ip_in_a_space(port)) {
++		ipc_space_t receiver = ip_get_receiver(port);
++		launchd = receiver != IS_NULL && is_active(receiver) &&
++		    receiver->is_task != TASK_NULL && task_pid(receiver->is_task) == 1;
++	}
++	ip_mq_unlock(port);
++	return launchd;
++}
++
++static bool
++j7_vproc_reply(const mach_msg_user_header_t *header, mach_msg_size_t size,
++    mach_msg_size_t descriptors, vm_map_address_t msg_addr)
++{
++	const mach_msg_bits_t reply = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
++	if (header->msgh_id != 0x200 && header->msgh_id != 0x21a) {
++		return false;
++	}
++	if (header->msgh_bits == reply && descriptors == 0) {
++		return size == 36 || (header->msgh_id == 0x200 && size == 164);
++	}
++	if (header->msgh_id == 0x21a && size == 52 && descriptors == 1 &&
++	    header->msgh_bits == (reply | MACH_MSGH_BITS_COMPLEX)) {
++		mach_msg_ool_ports_descriptor32_t ports;
++		return copyinmsg(msg_addr + sizeof(mach_msg_user_base_t), &ports,
++		           sizeof(ports)) == 0 && ports.type == MACH_MSG_OOL_PORTS_DESCRIPTOR;
++	}
++	return false;
++}
++
+ static bool
+ j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
+     mach_msg_size_t size, mach_msg_size_t descriptors)
+@@ -793,6 +849,18 @@ mach_msg_copyin_user_header(
  	}
  
  	const bool legacy_armv7 = j7_mach_legacy_abi(task);
@@ -930,7 +1006,7 @@ index 17300d9..ded4baa 100644
  
  	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
-@@ -955,6 +967,10 @@ mach_msg_copyin_user_header(
+@@ -955,6 +1023,10 @@ mach_msg_copyin_user_header(
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 && msg_size == 100;
  		break;
@@ -941,3 +1017,16 @@ index 17300d9..ded4baa 100644
  	case 2809: /* io_registry_entry_from_path, inline io_string_t[512] */
  		known_request = msg_size >= 40 && msg_size <= 552;
  		known_id = known_request && user_base.header.msgh_bits == request_bits;
+@@ -1006,6 +1078,12 @@ mach_msg_copyin_user_header(
+ 			init_destination = MACH64_SEND_MQ_CALL;
+ 		} else if (known_request && user_base.header.msgh_bits == request_bits) {
+ 			init_destination = destination;
++		} else if (!known_id &&
++		    ((j7_vproc_request_id(request_id) &&
++		    j7_vproc_destination(task, user_base.header.msgh_remote_port)) ||
++		    (task_pid(task) == 1 &&
++		    j7_vproc_reply(&user_base.header, msg_size, descriptors, msg_addr)))) {
++			init_destination = MACH64_SEND_MQ_CALL;
+ 		}
+ 	}
+ #endif
