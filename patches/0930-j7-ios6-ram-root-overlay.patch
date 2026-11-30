@@ -328,7 +328,7 @@ index 56e9809..fae4248 100644
  		devfs_make_node(makedev(cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
  		emmc_ready = true;
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 9087a0c..b98858a 100644
+index 9087a0c..ef0a16b 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -30,6 +30,21 @@
@@ -353,7 +353,7 @@ index 9087a0c..b98858a 100644
  #include <security/audit/audit.h>
  
  #if CONFIG_MACF
-@@ -46,6 +61,412 @@ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * p
+@@ -46,6 +61,457 @@ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * p
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
  extern void j7_trace_bsd_syscall(proc_t p, unsigned int code);
@@ -557,11 +557,57 @@ index 9087a0c..b98858a 100644
 +		    code == SYS_recvmsg || code == SYS_recvmsg_nocancel);
 +	}
 +}
++static bool
++j7_job_trace_enabled(void)
++{
++	int ios_init = 0, enabled = 0;
++	return PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1 &&
++	       PE_parse_boot_argn("j7jobtrace", &enabled, sizeof(enabled)) && enabled == 1;
++}
++
++static void
++j7_trace_connect_address(proc_t proc, unsigned int code, uthread_t thread)
++{
++	if ((strcmp(proc->p_comm, "launchctl") != 0 && strcmp(proc->p_comm, "notifyd") != 0) ||
++	    !j7_job_trace_enabled()) {
++		return;
++	}
++
++	struct sockaddr_un address;
++	const unsigned int length = (unsigned int)thread->uu_arg[2];
++	const size_t bytes = MIN((size_t)length, sizeof(address));
++	const size_t path_offset = offsetof(struct sockaddr_un, sun_path);
++	const user_addr_t address_ptr = (user_addr_t)thread->uu_arg[1];
++	int error = bytes != 0 ? copyin(address_ptr, &address, bytes) : 0;
++	if (error != 0 || bytes < path_offset) {
++		printf("J7 connect: pid=%d sc=%u len=%u copyin=%d header_bytes=%zu\n",
++		    proc_pid(proc), code, length, error, error == 0 ? bytes : 0);
++		return;
++	}
++
++	const uint8_t *raw = (const uint8_t *)&address;
++	static const char digits[] = "0123456789abcdef";
++	char hex[2 * sizeof(address) + 1];
++	size_t i = 0;
++	for (; i < bytes; i++) {
++		hex[2 * i] = digits[raw[i] >> 4];
++		hex[2 * i + 1] = digits[raw[i] & 0xf];
++		if (i >= path_offset && raw[i] == 0) {
++			i++;
++			break;
++		}
++	}
++	hex[2 * i] = '\0';
++	printf("J7 connect: pid=%d sc=%u len=%u sun_len=%u sun_family=%u hex=%s\n",
++	    proc_pid(proc), code, length, (unsigned int)address.sun_len,
++	    (unsigned int)address.sun_family, hex);
++}
++
 +static void
 +j7_trace_launch_socket(proc_t proc, unsigned int code, uthread_t thread, int error)
 +{
 +	const int pid = proc_pid(proc);
-+	const bool server = pid == 1 && strcmp(proc->p_comm, "launchd") == 0;
++	const bool server = pid == 1;
 +	const bool client = strcmp(proc->p_comm, "launchctl") == 0 ||
 +	    strcmp(proc->p_comm, "notifyd") == 0;
 +	if (!server && !client) {
@@ -583,11 +629,11 @@ index 9087a0c..b98858a 100644
 +		break;
 +	case SYS_mkdir: {
 +		size_t copied = 0;
-+		if (server && copyinstr((user_addr_t)thread->uu_arg[0],
-+		    path, sizeof(path), &copied) == 0 &&
-+		    (strncmp(path, "/var/tmp", sizeof("/var/tmp") - 1) == 0 ||
-+		    strncmp(path, "/private/var/tmp", sizeof("/private/var/tmp") - 1) == 0)) {
-+			printf("J7 socket: pid=%d mkdir err=%d rc=%d path=%s\n", pid, error, result, path);
++		if (server) {
++			int path_error = copyinstr((user_addr_t)thread->uu_arg[0],
++			    path, sizeof(path), &copied);
++			printf("J7 socket: pid=%d mkdir err=%d rc=%d path_copy=%d path=%s\n",
++			    pid, error, result, path_error, path_error == 0 ? path : "-");
 +		}
 +		return;
 +	}
@@ -662,9 +708,8 @@ index 9087a0c..b98858a 100644
 +static void
 +j7_trace_job_syscall(proc_t proc, unsigned int code, uthread_t thread, int error)
 +{
-+	int ios_init = 0, enabled = 0, stat_trace = 0;
-+	if (!PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) || ios_init != 1 ||
-+	    !PE_parse_boot_argn("j7jobtrace", &enabled, sizeof(enabled)) || enabled != 1) {
++	int stat_trace = 0;
++	if (!j7_job_trace_enabled()) {
 +		return;
 +	}
 +	j7_trace_launch_socket(proc, code, thread, error);
@@ -766,7 +811,17 @@ index 9087a0c..b98858a 100644
  #endif
  
  static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
-@@ -230,6 +651,9 @@ unix_syscall(
+@@ -221,6 +687,9 @@ unix_syscall(
+ 		args->targetconc_ptr = USER_ADDR_NULL;
+ 		args->tsd_offset = 0;
+ 	}
++	if (is_saved_state32(state) && (code == SYS_connect || code == SYS_connect_nocancel)) {
++		j7_trace_connect_address(proc, code, uthread);
++	}
+ #endif
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+@@ -230,6 +699,9 @@ unix_syscall(
  		printf("ARMv7 PID%d pthread: syscall=%u error=%d result=%x\n",
  		    pid, (unsigned int)code, error, (unsigned int)uthread->uu_rval[0]);
  	}
@@ -921,10 +976,10 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..2ea3e42 100644
+index 17300d9..9c641bf 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -129,6 +129,62 @@ j7_mach_legacy_abi(task_t task)
+@@ -129,6 +129,88 @@ j7_mach_legacy_abi(task_t task)
  	       PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
  }
  
@@ -964,6 +1019,32 @@ index 17300d9..2ea3e42 100644
 +	return launchd;
 +}
 +
++static void
++j7_trace_getsocket_reply(mach_msg_size_t size, mach_vm_address_t msg_addr)
++{
++	/* 10B329: NDR at 24, RetCode at 32, inline sockpath at 36. */
++	const mach_msg_size_t ret_offset = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
++	const mach_msg_size_t path_offset = ret_offset + sizeof(kern_return_t);
++	kern_return_t ret;
++	char path[49] = {0};
++
++	if (size < path_offset) {
++		printf("J7 getsocket: id=0x200 size=%u truncated\n", size);
++		return;
++	}
++	int error = copyinmsg(msg_addr + ret_offset, (char *)&ret, sizeof(ret));
++	if (error != 0) {
++		printf("J7 getsocket: id=0x200 size=%u RetCode_copyin=%d\n", size, error);
++		return;
++	}
++	mach_msg_size_t bytes = MIN(size - path_offset, sizeof(path) - 1);
++	if (bytes != 0) {
++		error = copyinmsg(msg_addr + path_offset, path, bytes);
++	}
++	printf("J7 getsocket: id=0x200 size=%u RetCode=%d path_copyin=%d path=\"%s\"\n",
++	    size, ret, error, error == 0 ? path : "-");
++}
++
 +static bool
 +j7_vproc_reply(const mach_msg_user_header_t *header, mach_msg_size_t size,
 +    mach_msg_size_t descriptors, vm_map_address_t msg_addr)
@@ -987,10 +1068,13 @@ index 17300d9..2ea3e42 100644
  static bool
  j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
      mach_msg_size_t size, mach_msg_size_t descriptors)
-@@ -793,6 +849,18 @@ mach_msg_copyin_user_header(
+@@ -793,6 +875,21 @@ mach_msg_copyin_user_header(
  	}
  
  	const bool legacy_armv7 = j7_mach_legacy_abi(task);
++	if (legacy_armv7 && task_pid(task) == 1 && user_base.header.msgh_id == 0x200) {
++		j7_trace_getsocket_reply(msg_size, msg_addr);
++	}
 +	if (legacy_armv7 && user_base.header.msgh_id == 402 &&
 +	    strcmp(proc_name_address(current_proc()), "notifyd") == 0) {
 +		static const char service[] = "com.apple.system.notification_center";
@@ -1006,18 +1090,19 @@ index 17300d9..2ea3e42 100644
  
  	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
-@@ -955,6 +1023,10 @@ mach_msg_copyin_user_header(
+@@ -955,6 +1052,11 @@ mach_msg_copyin_user_header(
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 && msg_size == 100;
  		break;
 +	case 2805: /* io_registry_entry_get_property, inline io_name_t[128] */
++	case 2832: /* io_registry_entry_get_path, inline io_name_t[128] */
 +		known_request = msg_size >= 40 && msg_size <= 168;
 +		known_id = known_request && user_base.header.msgh_bits == request_bits;
 +		break;
  	case 2809: /* io_registry_entry_from_path, inline io_string_t[512] */
  		known_request = msg_size >= 40 && msg_size <= 552;
  		known_id = known_request && user_base.header.msgh_bits == request_bits;
-@@ -1006,6 +1078,12 @@ mach_msg_copyin_user_header(
+@@ -1006,6 +1108,12 @@ mach_msg_copyin_user_header(
  			init_destination = MACH64_SEND_MQ_CALL;
  		} else if (known_request && user_base.header.msgh_bits == request_bits) {
  			init_destination = destination;
