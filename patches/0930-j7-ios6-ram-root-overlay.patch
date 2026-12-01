@@ -1012,14 +1012,64 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..359e092 100644
+index 17300d9..0398e3d 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -130,12 +130,116 @@ j7_mach_legacy_abi(task_t task)
+@@ -104,6 +104,7 @@
+ #include <ipc/ipc_notify.h>
+ #include <ipc/ipc_port.h>
+ #include <ipc/ipc_pset.h>
++#include <ipc/ipc_right.h>
+ #include <ipc/ipc_space.h>
+ #include <ipc/ipc_entry.h>
+ #include <ipc/ipc_importance.h>
+@@ -114,6 +115,7 @@
+ 
+ #include <sys/kdebug.h>
+ #include <sys/proc_ro.h>
++#include <sys/proc.h>
+ #include <sys/codesign.h>
+ 
+ #include <libkern/coreanalytics/coreanalytics.h>
+@@ -130,12 +132,150 @@ j7_mach_legacy_abi(task_t task)
  }
  
  static bool
 -j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
++j7_mach_user_destination(task_t sender, mach_port_name_t name, pid_t *pid)
++{
++	ipc_entry_bits_t bits;
++	ipc_object_t object;
++	if (ipc_right_lookup_read(sender->itk_space, name, &bits, &object) != KERN_SUCCESS) {
++		return false;
++	}
++
++	bool eligible = false;
++	if (io_otype(object) == IOT_PORT) {
++		task_t receiver = j7_ipc_receiver_locked(ip_object_to_port(object));
++		if (receiver != TASK_NULL) {
++			*pid = task_pid(receiver);
++			eligible = *pid > 0 && !task_has_64Bit_addr(receiver);
++		}
++	}
++	io_unlock(object);
++	return eligible;
++}
++
++static void
++j7_trace_mach_destination(const char *route, const mach_msg_user_header_t *header,
++    mach_msg_size_t size, mach_msg_size_t descriptors, pid_t receiver)
++{
++	char comm[32] = {0};
++	if (receiver > 0) {
++		proc_name(receiver, comm, sizeof(comm));
++	}
++	printf("ARMv7 %s Mach id=0x%x pid=%d bits=0x%x size=%u desc=%u dst_pid=%d dst_comm=%s\n",
++	    route, (unsigned int)header->msgh_id, task_pid(current_task()), header->msgh_bits,
++	    size, descriptors, receiver, comm[0] != '\0' ? comm : "-");
++}
++
++static bool
 +j7_vproc_request_id(mach_msg_id_t id)
 +{
 +	/* Populated slots in the 10B329 launchd dispatcher. */
@@ -1134,7 +1184,7 @@ index 17300d9..359e092 100644
  
  	/* 10B329 liblaunch wire layouts. Some IDs overlap the host_priv subsystem. */
  	switch (header->msgh_id) {
-@@ -150,17 +254,6 @@ j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
+@@ -150,17 +290,6 @@ j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
  	case 420: /* vproc_swap_complex, with one out-of-line descriptor */
  		return header->msgh_bits == (request | MACH_MSGH_BITS_COMPLEX) &&
  		       descriptors == 1 && size == 60;
@@ -1152,7 +1202,7 @@ index 17300d9..359e092 100644
  	default:
  		return false;
  	}
-@@ -793,6 +886,24 @@ mach_msg_copyin_user_header(
+@@ -793,6 +922,24 @@ mach_msg_copyin_user_header(
  	}
  
  	const bool legacy_armv7 = j7_mach_legacy_abi(task);
@@ -1177,7 +1227,7 @@ index 17300d9..359e092 100644
  
  	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
-@@ -822,6 +933,11 @@ mach_msg_copyin_user_header(
+@@ -822,6 +969,11 @@ mach_msg_copyin_user_header(
  	case 3609: /* thread_depress_abort */
  		known_request = msg_size == sizeof(mach_msg_user_header_t);
  		break;
@@ -1189,7 +1239,7 @@ index 17300d9..359e092 100644
  	case 204: /* host_processor_info */
  	case 206: /* host_get_clock_service */
  	case 3201: /* mach_port_type */
-@@ -955,13 +1071,27 @@ mach_msg_copyin_user_header(
+@@ -955,13 +1107,27 @@ mach_msg_copyin_user_header(
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 && msg_size == 100;
  		break;
@@ -1219,7 +1269,7 @@ index 17300d9..359e092 100644
  	case 407: /* launchd post-fork ping, distinct from the legacy host_processors RPC */
  		if (!(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
  			known_id = false;
-@@ -972,17 +1102,6 @@ mach_msg_copyin_user_header(
+@@ -972,17 +1138,6 @@ mach_msg_copyin_user_header(
  		    msg_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t);
  		destination = MACH64_SEND_MQ_CALL;
  		break;
@@ -1237,11 +1287,16 @@ index 17300d9..359e092 100644
  	case 137000: /* launchd internal handle_kqueue request */
  		known_request = msg_size == request_prefix + sizeof(int32_t);
  		destination = MACH64_SEND_MQ_CALL;
-@@ -1002,10 +1121,15 @@ mach_msg_copyin_user_header(
+@@ -1001,11 +1156,27 @@ mach_msg_copyin_user_header(
+ 		break;
  	}
  	const mach_msg_id_t request_id = user_base.header.msgh_id;
++	pid_t receiver_pid = -1;
  	if (legacy_armv7) {
 -		if (j7_bootstrap_queue_message(&user_base.header, msg_size, descriptors)) {
++		const bool user_destination = j7_mach_user_destination(task,
++		    user_base.header.msgh_remote_port, &receiver_pid);
++
 +		if (j7_bootstrap_queue_request(&user_base.header, msg_size, descriptors)) {
  			init_destination = MACH64_SEND_MQ_CALL;
  		} else if (known_request && user_base.header.msgh_bits == request_bits) {
@@ -1251,9 +1306,34 @@ index 17300d9..359e092 100644
 +		    j7_vproc_destination(task, user_base.header.msgh_remote_port)) ||
 +		    j7_vproc_reply(task, &user_base.header, msg_size, descriptors, msg_addr))) {
 +			init_destination = MACH64_SEND_MQ_CALL;
++		}
++
++		/* Use the actual destination for user RPCs, including IDs shared with kernel MIG. */
++		if (user_destination && init_destination != MACH64_SEND_MQ_CALL) {
++			j7_trace_mach_destination("unlisted user", &user_base.header, msg_size,
++			    descriptors, receiver_pid);
++			init_destination = MACH64_SEND_MQ_CALL | MACH64_SEND_J7_ARMV7_USER;
  		}
  	}
  #endif
+@@ -1014,11 +1185,12 @@ mach_msg_copyin_user_header(
+ 		*send_options |= MACH64_MACH_MSG2 | init_destination;
+ 	} else if (!mach_msg_legacy_allowed(&user_base.header)) {
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+-		if (legacy_armv7 && !known_id) {
+-			printf("ARMv7 unknown Mach id=0x%x pid=%d bits=0x%x size=%u desc=%u\n",
+-			    (unsigned int)request_id, task_pid(task),
+-			    user_base.header.msgh_bits, msg_size, descriptors);
+-			return MACH_SEND_INVALID_OPTIONS;
++		if (legacy_armv7) {
++			j7_trace_mach_destination("unknown", &user_base.header, msg_size,
++			    descriptors, receiver_pid);
++			if (!known_id) {
++				return MACH_SEND_INVALID_OPTIONS;
++			}
+ 		}
+ #endif
+ 		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
 diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 index 5add84e..eabd82a 100644
 --- a/bsd/kern/sweet_amfi.c
@@ -1398,3 +1478,70 @@ index c3ce7f6..9bd6bb8 100644
  	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
  	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
  	    pid, exitval, 0, 0, 0);
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index b4d1276..2167784 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -2850,6 +2850,22 @@ ipc_kmsg_option_check(
+ 	return MACH_MSG_SUCCESS;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++task_t
++j7_ipc_receiver_locked(ipc_port_t port)
++{
++	if (!ip_active(port) || ip_is_kobject(port) || !ip_in_a_space(port)) {
++		return TASK_NULL;
++	}
++
++	ipc_space_t receiver = ip_get_receiver(port);
++	if (receiver == IS_NULL || !is_active(receiver)) {
++		return TASK_NULL;
++	}
++	return receiver->is_task;
++}
++#endif
++
+ /*
+  *	Routine:	ipc_kmsg_send
+  *	Purpose:
+@@ -2961,6 +2977,22 @@ retry:
+ 		return MACH_MSG_SUCCESS;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (option64 & MACH64_SEND_J7_ARMV7_USER) {
++		task_t receiver = j7_ipc_receiver_locked(port);
++		if (receiver == TASK_NULL || task_pid(receiver) <= 0 ||
++		    task_has_64Bit_addr(receiver)) {
++			ip_mq_unlock(port);
++#if IMPORTANCE_INHERITANCE
++			if (did_importance) {
++				ipc_importance_clean(kmsg);
++			}
++#endif
++			return MACH_SEND_INVALID_OPTIONS;
++		}
++	}
++#endif
++
+ 	if (ip_in_space(port, ipc_space_kernel)) {
+ 		require_ip_active(port);
+ 		port->ip_messages.imq_seqno++;
+diff --git a/osfmk/ipc/ipc_kmsg.h b/osfmk/ipc/ipc_kmsg.h
+index b176063..0121757 100644
+--- a/osfmk/ipc/ipc_kmsg.h
++++ b/osfmk/ipc/ipc_kmsg.h
+@@ -84,6 +84,12 @@
+ #include <ipc/ipc_object.h>
+ #include <sys/kdebug.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++/* Set only by the ARMv7 legacy trap after resolving an ordinary user port. */
++#define MACH64_SEND_J7_ARMV7_USER 0x0800000000000000ull
++extern task_t j7_ipc_receiver_locked(ipc_port_t port);
++#endif
++
+ /*
+  *	This structure is only the header for a kmsg buffer;
+  *	the actual buffer is normally larger. The rest of the buffer
