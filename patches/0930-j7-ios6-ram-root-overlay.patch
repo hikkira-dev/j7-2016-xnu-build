@@ -1266,3 +1266,105 @@ index 5add84e..eabd82a 100644
  	switch (call) {
  	case 4:         /* container path (audit token / pid) */
  	case 5:         /* extension issue */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index c11ea3b..5b349a8 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -128,6 +128,7 @@
+ #include <mach/semaphore.h>
+ #include <mach/sync_policy.h>
+ #include <kern/clock.h>
++#include <kern/thread_call.h>
+ #include <sys/csr.h>
+ #include <mach/kern_return.h>
+ #include <mach/thread_act.h>            /* for thread_resume() */
+@@ -1077,6 +1078,55 @@ bsd_init(void)
+ 	bsd_init_kprintf("done\n");
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++static thread_call_t j7_proc_snapshot_call;
++
++static int
++j7_proc_snapshot_row(proc_t p, __unused void *arg)
++{
++	const pid_t pid = proc_getpid(p);
++	if (pid == 0 || proc_is64bit_data(p)) {
++		return PROC_RETURNED;
++	}
++
++	char comm[sizeof(p->p_comm)];
++	proc_lock(p);
++	strlcpy(comm, p->p_comm, sizeof(comm));
++	const int state = p->p_stat;
++	const uint64_t start = p->p_stats->ps_start;
++	proc_unlock(p);
++
++	uint64_t lifetime_ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - start, &lifetime_ns);
++	printf("J7 proc: %s[%d] threads=%d state=%d age=%llus\n", comm, pid,
++	    get_task_numacts(proc_task(p)), state,
++	    (unsigned long long)(lifetime_ns / NSEC_PER_SEC));
++	return PROC_RETURNED;
++}
++
++static void
++j7_proc_snapshot_schedule(void)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(10, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(j7_proc_snapshot_call, deadline);
++}
++
++static void
++j7_proc_snapshot(__unused thread_call_param_t arg0, __unused thread_call_param_t arg1)
++{
++	static unsigned int samples;
++	printf("J7 proc snapshot %u/20\n", ++samples);
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, j7_proc_snapshot_row, NULL, NULL, NULL);
++	if (samples < 20) {
++		j7_proc_snapshot_schedule();
++	} else {
++		thread_call_free(j7_proc_snapshot_call);
++		j7_proc_snapshot_call = NULL;
++	}
++}
++#endif
++
+ void
+ bsdinit_task(void)
+ {
+@@ -1103,6 +1153,16 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	int ios_init = 0;
++	if (PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++		j7_proc_snapshot_call = thread_call_allocate_with_options(j7_proc_snapshot,
++		    NULL, THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
++		if (j7_proc_snapshot_call != NULL) {
++			j7_proc_snapshot_schedule();
++		}
++	}
++#endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index c3ce7f6..9bd6bb8 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2249,6 +2249,12 @@ proc_exit(proc_t p)
+ 	proc_unlock(p);
+ 	pid = proc_getpid(p);
+ 	exitval = p->p_xstat;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (j7_trace_ios_init == 1 && pid > 0 && !proc_is64bit_data(p)) {
++		const int code = WIFSIGNALED(exitval) ? 128 + WTERMSIG(exitval) : WEXITSTATUS(exitval);
++		printf("EXIT %s[%d] code=%d\n", p->p_comm, pid, code);
++	}
++#endif
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
+ 	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
+ 	    pid, exitval, 0, 0, 0);
