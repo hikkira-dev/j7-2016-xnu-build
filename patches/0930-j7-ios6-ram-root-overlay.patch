@@ -328,7 +328,7 @@ index 56e9809..fae4248 100644
  		devfs_make_node(makedev(cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
  		emmc_ready = true;
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 9087a0c..12cd21a 100644
+index 9087a0c..4a4d032 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
 @@ -30,6 +30,21 @@
@@ -838,17 +838,32 @@ index 9087a0c..12cd21a 100644
  #endif
  
  static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
-@@ -221,6 +714,9 @@ unix_syscall(
+@@ -221,15 +714,43 @@ unix_syscall(
  		args->targetconc_ptr = USER_ADDR_NULL;
  		args->tsd_offset = 0;
  	}
 +	if (is_saved_state32(state) && (code == SYS_connect || code == SYS_connect_nocancel)) {
 +		j7_trace_connect_address(proc, code, uthread);
 +	}
++	const bool bootstrap_wait = is_saved_state32(state) && pid == 2 &&
++	    strcmp(proc->p_comm, "launchctl") == 0 && j7_job_trace_enabled() &&
++	    (code == SYS_kevent || code == SYS_kevent64 || code == SYS_wait4 ||
++	    code == SYS_recvmsg || code == SYS_recvmsg_nocancel);
++	if (bootstrap_wait) {
++		printf("J7 bootstrap: BSD begin sc=%u arg0=%d arg2=%d arg4=%d\n",
++		    (unsigned int)code, (int)uthread->uu_arg[0],
++		    (int)uthread->uu_arg[2], (int)uthread->uu_arg[4]);
++	}
  #endif
  	AUDIT_SYSCALL_ENTER(code, proc, uthread);
  	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
-@@ -230,6 +726,18 @@ unix_syscall(
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (bootstrap_wait) {
++		printf("J7 bootstrap: BSD end sc=%u err=%d rc=%d\n", (unsigned int)code,
++		    error, error == 0 ? uthread->uu_rval[0] : -1);
++	}
+ 	if (legacy_pthread) {
  		printf("ARMv7 PID%d pthread: syscall=%u error=%d result=%x\n",
  		    pid, (unsigned int)code, error, (unsigned int)uthread->uu_rval[0]);
  	}
@@ -1012,7 +1027,7 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..74c33df 100644
+index 17300d9..911c8f0 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -104,6 +104,7 @@
@@ -1023,19 +1038,150 @@ index 17300d9..74c33df 100644
  #include <ipc/ipc_space.h>
  #include <ipc/ipc_entry.h>
  #include <ipc/ipc_importance.h>
-@@ -120,6 +121,7 @@
+@@ -118,8 +119,11 @@
  
+ #include <libkern/coreanalytics/coreanalytics.h>
+ 
++extern char *proc_name_address(struct proc *p);
++
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
  extern void j7_trace_mach_send(mach_msg_id_t id);
 +extern void proc_name(int pid, char *buf, int size);
  
  static bool
  j7_mach_legacy_abi(task_t task)
-@@ -130,12 +132,150 @@ j7_mach_legacy_abi(task_t task)
+@@ -130,12 +134,277 @@ j7_mach_legacy_abi(task_t task)
  }
  
  static bool
 -j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
++j7_iokit_id(mach_msg_id_t id)
++{
++	return id >= 2800 && id < 2891; /* is_iokit_subsystem in XNU 8796. */
++}
++
++static const char *
++j7_iokit_find_text(const char *data, size_t size, const char *text, size_t length)
++{
++	for (; size >= length; size--, data++) {
++		if (memcmp(data, text, length) == 0) {
++			return data;
++		}
++	}
++	return NULL;
++}
++
++static void
++j7_trace_iokit_request(const mach_msg_user_header_t *header, mach_msg_size_t size,
++    mach_msg_size_t descriptors, mach_vm_address_t address)
++{
++	const mach_msg_id_t id = header->msgh_id;
++	const char *kind = NULL;
++	mach_msg_size_t count_offset = sizeof(*header) + sizeof(NDR_record_t) + sizeof(uint32_t);
++	uint32_t limit = 128;
++	bool matching = false;
++	switch (id) {
++	case 2801:
++		kind = "class";
++		break;
++	case 2805:
++	case 2812:
++		kind = "property";
++		break;
++	case 2806:
++	case 2813:
++	case 2814:
++	case 2826:
++	case 2829:
++	case 2843:
++	case 2854:
++		kind = "plane";
++		break;
++	case 2809:
++		kind = "path";
++		limit = 512;
++		break;
++	case 2880:
++	case 2881:
++	case 2882:
++		/* io_struct_inband_t carries just a count, with no string offset. */
++		count_offset -= sizeof(uint32_t);
++		limit = 4096;
++		OS_FALLTHROUGH;
++	case 2804:
++	case 2844:
++	case 2873:
++		if (limit == 128) {
++			limit = 512;
++		}
++		kind = "match";
++		matching = true;
++		break;
++	}
++
++	char input[257];
++	char field[81] = "-";
++	const mach_msg_size_t data_offset = count_offset + sizeof(uint32_t);
++	uint32_t count;
++	if (kind != NULL && !(header->msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
++	    size >= data_offset &&
++	    copyinmsg(address + count_offset, (char *)&count, sizeof(count)) == 0 &&
++	    count != 0 && count <= limit && count <= size - data_offset) {
++		const size_t bytes = MIN((size_t)count, sizeof(input) - 1);
++		if (copyinmsg(address + data_offset, input, bytes) == 0) {
++			input[bytes] = '\0';
++			const char *value = input;
++			if (matching) {
++				static const char class_key[] = "<key>IOProviderClass</key>";
++				static const char string_tag[] = "<string>";
++				const char *key = j7_iokit_find_text(input, bytes, class_key,
++				    sizeof(class_key) - 1);
++				value = key != NULL ? j7_iokit_find_text(key, bytes - (size_t)(key - input),
++				    string_tag, sizeof(string_tag) - 1) : NULL;
++				if (value != NULL) {
++					value += sizeof(string_tag) - 1;
++					kind = "class";
++				}
++			}
++			if (value != NULL) {
++				size_t i = 0;
++				for (; i < sizeof(field) - 1 && value[i] != '\0' &&
++				    (!matching || value[i] != '<'); i++) {
++					field[i] = value[i] >= ' ' && value[i] <= '~' ? value[i] : '?';
++				}
++				field[i] = '\0';
++			}
++		}
++	}
++	printf("J7 IOKit: %s[%d] id=0x%x bits=0x%x size=%u desc=%u %s=%s\n",
++	    proc_name_address(current_proc()), task_pid(current_task()), (unsigned int)id,
++	    header->msgh_bits, size, descriptors, kind != NULL ? kind : "name", field);
++}
++
++static void
++j7_trace_iokit_result(mach_msg_id_t id, mach_msg_return_t result, bool received,
++    mach_vm_address_t address, mach_msg_size_t capacity)
++{
++	struct {
++		mach_msg_user_header_t header;
++		NDR_record_t ndr;
++		kern_return_t code;
++	} reply;
++	if (result == MACH_MSG_SUCCESS && received && capacity >= sizeof(reply) &&
++	    copyinmsg(address, (char *)&reply, sizeof(reply)) == 0 &&
++	    reply.header.msgh_id == id + 100 && reply.header.msgh_size == sizeof(reply) &&
++	    !(reply.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
++		printf("J7 IOKit reply: %s[%d] id=0x%x result=0 ret=%#x\n",
++		    proc_name_address(current_proc()), task_pid(current_task()),
++		    (unsigned int)id, (unsigned int)reply.code);
++	} else {
++		printf("J7 IOKit reply: %s[%d] id=0x%x result=%#x\n",
++		    proc_name_address(current_proc()), task_pid(current_task()),
++		    (unsigned int)id, (unsigned int)result);
++	}
++}
++
++static bool
 +j7_mach_user_destination(task_t sender, mach_port_name_t name, pid_t *pid)
 +{
 +	ipc_entry_bits_t bits;
@@ -1184,7 +1330,7 @@ index 17300d9..74c33df 100644
  
  	/* 10B329 liblaunch wire layouts. Some IDs overlap the host_priv subsystem. */
  	switch (header->msgh_id) {
-@@ -150,17 +290,6 @@ j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
+@@ -150,17 +419,6 @@ j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
  	case 420: /* vproc_swap_complex, with one out-of-line descriptor */
  		return header->msgh_bits == (request | MACH_MSGH_BITS_COMPLEX) &&
  		       descriptors == 1 && size == 60;
@@ -1202,10 +1348,29 @@ index 17300d9..74c33df 100644
  	default:
  		return false;
  	}
-@@ -793,6 +922,24 @@ mach_msg_copyin_user_header(
+@@ -607,7 +865,6 @@ mach_msg_copyin_data_vectors(
+ static TUNABLE(bool, allow_legacy_mach_msg, "allow_legacy_mach_msg", false);
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+-extern char *proc_name_address(struct proc *p);
+ 
+ CA_EVENT(mach_msg_trap_event,
+     CA_INT, msgh_id,
+@@ -785,6 +1042,7 @@ mach_msg_copyin_user_header(
+ 		/* desc count bound check in mach_msg_trap_send() */
+ 	}
+ 
++	memcpy(header, &user_base, sizeof(mach_msg_user_header_t));
+ 	mach_msg_option64_t init_destination = 0;
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	task_t task = current_task();
+@@ -793,6 +1051,27 @@ mach_msg_copyin_user_header(
  	}
  
  	const bool legacy_armv7 = j7_mach_legacy_abi(task);
++	if (legacy_armv7 && j7_iokit_id(header->msgh_id)) {
++		j7_trace_iokit_request(header, msg_size, descriptors, msg_addr);
++	}
 +	if (legacy_armv7 && task_pid(task) == 1 && user_base.header.msgh_id == 0x200) {
 +		j7_trace_getsocket_reply(msg_size, msg_addr);
 +	}
@@ -1227,7 +1392,7 @@ index 17300d9..74c33df 100644
  
  	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
-@@ -822,6 +969,11 @@ mach_msg_copyin_user_header(
+@@ -822,6 +1101,11 @@ mach_msg_copyin_user_header(
  	case 3609: /* thread_depress_abort */
  		known_request = msg_size == sizeof(mach_msg_user_header_t);
  		break;
@@ -1239,7 +1404,7 @@ index 17300d9..74c33df 100644
  	case 204: /* host_processor_info */
  	case 206: /* host_get_clock_service */
  	case 3201: /* mach_port_type */
-@@ -955,13 +1107,27 @@ mach_msg_copyin_user_header(
+@@ -955,13 +1239,27 @@ mach_msg_copyin_user_header(
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 && msg_size == 100;
  		break;
@@ -1269,7 +1434,7 @@ index 17300d9..74c33df 100644
  	case 407: /* launchd post-fork ping, distinct from the legacy host_processors RPC */
  		if (!(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
  			known_id = false;
-@@ -972,17 +1138,6 @@ mach_msg_copyin_user_header(
+@@ -972,17 +1270,6 @@ mach_msg_copyin_user_header(
  		    msg_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t);
  		destination = MACH64_SEND_MQ_CALL;
  		break;
@@ -1287,7 +1452,7 @@ index 17300d9..74c33df 100644
  	case 137000: /* launchd internal handle_kqueue request */
  		known_request = msg_size == request_prefix + sizeof(int32_t);
  		destination = MACH64_SEND_MQ_CALL;
-@@ -1001,11 +1156,27 @@ mach_msg_copyin_user_header(
+@@ -1001,11 +1288,27 @@ mach_msg_copyin_user_header(
  		break;
  	}
  	const mach_msg_id_t request_id = user_base.header.msgh_id;
@@ -1316,7 +1481,7 @@ index 17300d9..74c33df 100644
  		}
  	}
  #endif
-@@ -1014,11 +1185,12 @@ mach_msg_copyin_user_header(
+@@ -1014,11 +1317,12 @@ mach_msg_copyin_user_header(
  		*send_options |= MACH64_MACH_MSG2 | init_destination;
  	} else if (!mach_msg_legacy_allowed(&user_base.header)) {
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
@@ -1334,6 +1499,75 @@ index 17300d9..74c33df 100644
  		}
  #endif
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
+@@ -1029,7 +1333,6 @@ mach_msg_copyin_user_header(
+ 		return KERN_NOT_SUPPORTED;
+ 	}
+ 
+-	memcpy(header, &user_base, sizeof(mach_msg_user_header_t));
+ 
+ 	/*
+ 	 * return message "body" as desriptor count,
+@@ -1302,7 +1605,7 @@ mach_msg_overwrite_trap(
+ 	struct mach_msg_overwrite_trap_args *args)
+ {
+ #if XNU_TARGET_OS_OSX || XNU_TARGET_OS_IOS
+-	mach_msg_return_t       mr;
++	mach_msg_return_t       mr = MACH_MSG_SUCCESS;
+ 	bool                    filter_nonfatal;
+ 
+ 	mach_vm_address_t       msg_addr = args->msg;
+@@ -1326,12 +1629,22 @@ mach_msg_overwrite_trap(
+ 	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
+ 	option32 &= ~MACH_SEND_FILTER_NONFATAL;
+ 	mach_msg_option64_t send_options = option32;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	const bool legacy_armv7 = j7_mach_legacy_abi(current_task());
++	const bool bootstrap = legacy_armv7 && task_pid(current_task()) == 2 &&
++	    strcmp(proc_name_address(current_proc()), "launchctl") == 0;
++#endif
+ 
+ 	KDBG(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_INFO) | DBG_FUNC_START);
+ 
+ 	if (option32 & MACH_SEND_MSG) {
+ 		mr = mach_msg_copyin_user_header(msg_addr, send_size, &user_header, &desc_count, &send_options);
+ 		if (mr != MACH_MSG_SUCCESS) {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++			if (legacy_armv7 && j7_iokit_id(user_header.msgh_id)) {
++				j7_trace_iokit_result(user_header.msgh_id, mr, false, 0, 0);
++			}
++#endif
+ 			return mr;
+ 		}
+ 	}
+@@ -1365,12 +1678,28 @@ mach_msg_overwrite_trap(
+ 		if (rcv_msg_addr != 0) {
+ 			msg_addr = rcv_msg_addr;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		if (bootstrap) {
++			printf("J7 bootstrap: Mach recv begin req=%#x name=%#x opts=%#x timeout=%u\n",
++			    (unsigned int)user_header.msgh_id, rcv_name, option32, msg_timeout);
++		}
++#endif
+ 		mr = mach_msg_trap_receive(msg_addr, 0, (mach_msg_option64_t)option32,
+ 		    msg_timeout, sync_send, rcv_size, 0, rcv_name);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		if (bootstrap) {
++			printf("J7 bootstrap: Mach recv end req=%#x result=%#x\n",
++			    (unsigned int)user_header.msgh_id, (unsigned int)mr);
++		}
++#endif
+ 	}
+ 
+ end:
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (legacy_armv7 && j7_iokit_id(user_header.msgh_id)) {
++		j7_trace_iokit_result(user_header.msgh_id, mr, (option32 & MACH_RCV_MSG) != 0,
++		    msg_addr, rcv_size);
++	}
+ 	if (send_options & MACH64_MACH_MSG2) {
+ 		printf("ARMv7 PID%d Mach IPC: id=%x result=%x\n",
+ 		    task_pid(current_task()), (unsigned int)user_header.msgh_id, (unsigned int)mr);
 diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 index 5add84e..eabd82a 100644
 --- a/bsd/kern/sweet_amfi.c
