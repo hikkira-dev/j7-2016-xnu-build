@@ -985,7 +985,7 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..7016b36 100644
+index 17300d9..71a2313 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -130,12 +130,116 @@ j7_mach_legacy_abi(task_t task)
@@ -1147,7 +1147,19 @@ index 17300d9..7016b36 100644
  
  	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
-@@ -955,13 +1063,27 @@ mach_msg_copyin_user_header(
+@@ -822,6 +930,11 @@ mach_msg_copyin_user_header(
+ 	case 3609: /* thread_depress_abort */
+ 		known_request = msg_size == sizeof(mach_msg_user_header_t);
+ 		break;
++	case 3600: /* thread_terminate: the 10B329 stub consumes a send right */
++		request_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
++		known_request = descriptors == 0 && msg_size == sizeof(mach_msg_user_header_t);
++		known_id = known_request && user_base.header.msgh_bits == request_bits;
++		break;
+ 	case 204: /* host_processor_info */
+ 	case 206: /* host_get_clock_service */
+ 	case 3201: /* mach_port_type */
+@@ -955,13 +1068,27 @@ mach_msg_copyin_user_header(
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 && msg_size == 100;
  		break;
@@ -1177,7 +1189,7 @@ index 17300d9..7016b36 100644
  	case 407: /* launchd post-fork ping, distinct from the legacy host_processors RPC */
  		if (!(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
  			known_id = false;
-@@ -972,17 +1094,6 @@ mach_msg_copyin_user_header(
+@@ -972,17 +1099,6 @@ mach_msg_copyin_user_header(
  		    msg_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t);
  		destination = MACH64_SEND_MQ_CALL;
  		break;
@@ -1195,7 +1207,7 @@ index 17300d9..7016b36 100644
  	case 137000: /* launchd internal handle_kqueue request */
  		known_request = msg_size == request_prefix + sizeof(int32_t);
  		destination = MACH64_SEND_MQ_CALL;
-@@ -1002,10 +1113,15 @@ mach_msg_copyin_user_header(
+@@ -1002,10 +1118,15 @@ mach_msg_copyin_user_header(
  	}
  	const mach_msg_id_t request_id = user_base.header.msgh_id;
  	if (legacy_armv7) {
