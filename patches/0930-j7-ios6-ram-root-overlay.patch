@@ -1027,7 +1027,7 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..911c8f0 100644
+index 17300d9..8762b9a 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -104,6 +104,7 @@
@@ -1507,7 +1507,19 @@ index 17300d9..911c8f0 100644
  
  	/*
  	 * return message "body" as desriptor count,
-@@ -1302,7 +1605,7 @@ mach_msg_overwrite_trap(
+@@ -1266,6 +1569,11 @@ mach_msg_trap_receive(
+ 	self->ith_receiver_name = MACH_PORT_NULL;
+ 	self->ith_knote = ITH_KNOTE_NULL;
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (j7_mach_legacy_abi(current_task())) {
++		os_atomic_store(&self->j7_wait_receive_name, rcv_name, relaxed);
++	}
++#endif
+ 	ipc_mqueue_receive(io_waitq(object),
+ 	    option64, max_msg_rcv_size,
+ 	    max_aux_rcv_size, msg_timeout,
+@@ -1302,7 +1610,7 @@ mach_msg_overwrite_trap(
  	struct mach_msg_overwrite_trap_args *args)
  {
  #if XNU_TARGET_OS_OSX || XNU_TARGET_OS_IOS
@@ -1516,7 +1528,7 @@ index 17300d9..911c8f0 100644
  	bool                    filter_nonfatal;
  
  	mach_vm_address_t       msg_addr = args->msg;
-@@ -1326,12 +1629,22 @@ mach_msg_overwrite_trap(
+@@ -1326,12 +1634,22 @@ mach_msg_overwrite_trap(
  	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
  	option32 &= ~MACH_SEND_FILTER_NONFATAL;
  	mach_msg_option64_t send_options = option32;
@@ -1539,7 +1551,7 @@ index 17300d9..911c8f0 100644
  			return mr;
  		}
  	}
-@@ -1365,12 +1678,28 @@ mach_msg_overwrite_trap(
+@@ -1365,12 +1683,28 @@ mach_msg_overwrite_trap(
  		if (rcv_msg_addr != 0) {
  			msg_addr = rcv_msg_addr;
  		}
@@ -1611,7 +1623,7 @@ index 5add84e..eabd82a 100644
  	case 4:         /* container path (audit token / pid) */
  	case 5:         /* extension issue */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index c11ea3b..5b349a8 100644
+index 4df41ba..24c60cd 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -128,6 +128,7 @@
@@ -1622,12 +1634,13 @@ index c11ea3b..5b349a8 100644
  #include <sys/csr.h>
  #include <mach/kern_return.h>
  #include <mach/thread_act.h>            /* for thread_resume() */
-@@ -1077,6 +1078,55 @@ bsd_init(void)
+@@ -1049,6 +1050,57 @@ bsd_init(void)
  	bsd_init_kprintf("done\n");
  }
  
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
 +static thread_call_t j7_proc_snapshot_call;
++extern void j7_task_snapshot_waits(task_t task, pid_t pid);
 +
 +static int
 +j7_proc_snapshot_row(proc_t p, __unused void *arg)
@@ -1649,6 +1662,7 @@ index c11ea3b..5b349a8 100644
 +	printf("J7 proc: %s[%d] threads=%d state=%d age=%llus\n", comm, pid,
 +	    get_task_numacts(proc_task(p)), state,
 +	    (unsigned long long)(lifetime_ns / NSEC_PER_SEC));
++	j7_task_snapshot_waits(proc_task(p), pid);
 +	return PROC_RETURNED;
 +}
 +
@@ -1678,7 +1692,7 @@ index c11ea3b..5b349a8 100644
  void
  bsdinit_task(void)
  {
-@@ -1103,6 +1153,16 @@ bsdinit_task(void)
+@@ -1075,6 +1127,16 @@ bsdinit_task(void)
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -1779,3 +1793,123 @@ index b176063..0121757 100644
  /*
   *	This structure is only the header for a kmsg buffer;
   *	the actual buffer is normally larger. The rest of the buffer
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index c40c6ea..12c2374 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -260,6 +260,9 @@ extern unsigned int gFastIPI;
+ static arm_saved_state64_t *original_faulting_state = NULL;
+ 
+ TUNABLE(bool, fp_exceptions_enabled, "-fp_exceptions", false);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++static TUNABLE(int, j7_snapshot_ios_init, "j7iosinit", 0);
++#endif
+ 
+ extern vm_offset_t static_memory_end;
+ 
+@@ -1643,6 +1646,17 @@ handle_svc(arm_saved_state_t *state)
+ 	thread_t thread  = current_thread();
+ 	struct   proc *p;
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (is_saved_state32(state) && j7_snapshot_ios_init == 1) {
++		uint32_t code = (uint32_t)trap_no;
++		if (trap_no == 0) {
++			code = (uint16_t)saved_state32(state)->r[0];
++		}
++		os_atomic_store(&thread->j7_last_svc, code, relaxed);
++		os_atomic_store(&thread->j7_wait_receive_name, MACH_PORT_NULL, relaxed);
++	}
++#endif
++
+ #define handle_svc_kprintf(x...) /* kprintf("handle_svc: " x) */
+ 
+ #define TRACE_SYSCALL 1
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 24ed326..84395ca 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7207,6 +7207,68 @@ current_task(void)
+ /* defined in bsd/kern/kern_prot.c */
+ extern int get_audit_token_pid(audit_token_t *audit_token);
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++void j7_task_snapshot_waits(task_t task, pid_t pid);
++
++void
++j7_task_snapshot_waits(task_t task, pid_t pid)
++{
++	struct j7_wait_sample {
++		uint64_t tid;
++		uint64_t event;
++		uint32_t state;
++		uint32_t hint;
++		uint32_t svc;
++		mach_port_name_t port;
++	};
++	task_lock(task);
++	size_t capacity = task->thread_count;
++	task_unlock(task);
++	if (capacity == 0) {
++		return;
++	}
++	size_t bytes = capacity * sizeof(struct j7_wait_sample);
++	struct j7_wait_sample *samples = kalloc_data(bytes, Z_WAITOK);
++	if (samples == NULL) {
++		return;
++	}
++	thread_t thread;
++	size_t count = 0;
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		if (count == capacity) {
++			break;
++		}
++		spl_t s = splsched();
++		thread_lock(thread);
++		const uint32_t state = thread->state;
++		if (!(state & TH_RUN)) {
++			struct j7_wait_sample *sample = &samples[count++];
++			sample->tid = thread->thread_id;
++			sample->state = state;
++			sample->svc = os_atomic_load(&thread->j7_last_svc, relaxed);
++			sample->hint = (state & TH_WAIT) ? thread->block_hint : 0;
++			sample->event = (state & TH_WAIT) ?
++			    VM_KERNEL_ADDRPERM(thread->wait_event) : 0;
++			sample->port = sample->hint == kThreadWaitPortReceive ?
++			    os_atomic_load(&thread->j7_wait_receive_name, relaxed) : MACH_PORT_NULL;
++		}
++		thread_unlock(thread);
++		splx(s);
++	}
++	task_unlock(task);
++	for (size_t i = 0; i < count; i++) {
++		const struct j7_wait_sample *sample = &samples[i];
++		const int32_t svc = (int32_t)sample->svc;
++		printf("J7 wait: pid=%d tid=%llu state=%#x %s=%d hint=%u event=%#llx port=%#x\n",
++		    pid, (unsigned long long)sample->tid, sample->state,
++		    svc < 0 ? "mach" : "bsd", svc, sample->hint,
++		    (unsigned long long)sample->event, sample->port);
++	}
++	kfree_data(samples, bytes);
++}
++#endif
++
+ int
+ task_pid(task_t task)
+ {
+diff --git a/osfmk/kern/thread.h b/osfmk/kern/thread.h
+index 242233a..7651f0a 100644
+--- a/osfmk/kern/thread.h
++++ b/osfmk/kern/thread.h
+@@ -768,6 +768,10 @@ struct thread {
+ 	/* Statistics accumulated per-thread and aggregated per-task */
+ 	uint32_t                syscalls_unix;
+ 	uint32_t                syscalls_mach;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	uint32_t                j7_last_svc;
++	mach_port_name_t        j7_wait_receive_name;
++#endif
+ 	ledger_t                t_ledger;
+ 	ledger_t                t_threadledger; /* per thread ledger */
+ 	ledger_t                t_bankledger;                /* ledger to charge someone */
