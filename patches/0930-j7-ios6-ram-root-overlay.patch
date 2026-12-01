@@ -1027,7 +1027,7 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..8762b9a 100644
+index 17300d9..fbac9da 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -104,6 +104,7 @@
@@ -1038,7 +1038,7 @@ index 17300d9..8762b9a 100644
  #include <ipc/ipc_space.h>
  #include <ipc/ipc_entry.h>
  #include <ipc/ipc_importance.h>
-@@ -118,8 +119,11 @@
+@@ -118,10 +119,13 @@
  
  #include <libkern/coreanalytics/coreanalytics.h>
  
@@ -1048,9 +1048,12 @@ index 17300d9..8762b9a 100644
  extern void j7_trace_mach_send(mach_msg_id_t id);
 +extern void proc_name(int pid, char *buf, int size);
  
- static bool
+-static bool
++bool
  j7_mach_legacy_abi(task_t task)
-@@ -130,12 +134,277 @@ j7_mach_legacy_abi(task_t task)
+ {
+ 	int ios_init = 0;
+@@ -130,12 +134,320 @@ j7_mach_legacy_abi(task_t task)
  }
  
  static bool
@@ -1202,6 +1205,49 @@ index 17300d9..8762b9a 100644
 +	return eligible;
 +}
 +
++static bool
++j7_trace_ipc_daemon(const char *comm)
++{
++	return strcmp(comm, "backboardd") == 0 || strcmp(comm, "notifyd") == 0 ||
++	       strcmp(comm, "syslogd") == 0;
++}
++
++pid_t
++j7_ipc_sender_pid(ipc_kmsg_t kmsg)
++{
++	return (pid_t)ipc_kmsg_get_trailer(kmsg, false)->msgh_audit.val[5];
++}
++
++void
++j7_trace_ipc(const char *stage, const struct j7_ipc_trace *trace,
++    mach_msg_size_t size, mach_msg_return_t result, unsigned int depth, unsigned int knote)
++{
++	static unsigned int lines;
++	if (os_atomic_load(&lines, relaxed) >= 300) {
++		return;
++	}
++	char src[32] = {0}, dst[32] = {0};
++	if (trace->source > 0) {
++		proc_name(trace->source, src, sizeof(src));
++	}
++	if (trace->destination > 0) {
++		proc_name(trace->destination, dst, sizeof(dst));
++	}
++	if (!j7_trace_ipc_daemon(src) && !j7_trace_ipc_daemon(dst)) {
++		return;
++	}
++	const unsigned int line = os_atomic_inc(&lines, relaxed);
++	if (line <= 300) {
++		const mach_msg_user_header_t *hdr = &trace->header;
++		printf("J7 IPC %u %s %s[%d]>%s[%d] id=%#x bits=%#x size=%u remote=%#x local=%#x right=%u/%u rc=%#x depth=%u knote=%u\n",
++		    line, stage, src, trace->source, dst, trace->destination,
++		    (unsigned int)hdr->msgh_id, hdr->msgh_bits, size,
++		    hdr->msgh_remote_port, hdr->msgh_local_port,
++		    MACH_MSGH_BITS_REMOTE(hdr->msgh_bits), MACH_MSGH_BITS_LOCAL(hdr->msgh_bits),
++		    (unsigned int)result, depth, knote);
++	}
++}
++
 +static void
 +j7_trace_mach_destination(const char *route, const mach_msg_user_header_t *header,
 +    mach_msg_size_t size, mach_msg_size_t descriptors, pid_t receiver)
@@ -1330,7 +1376,7 @@ index 17300d9..8762b9a 100644
  
  	/* 10B329 liblaunch wire layouts. Some IDs overlap the host_priv subsystem. */
  	switch (header->msgh_id) {
-@@ -150,17 +419,6 @@ j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
+@@ -150,17 +462,6 @@ j7_bootstrap_queue_message(const mach_msg_user_header_t *header,
  	case 420: /* vproc_swap_complex, with one out-of-line descriptor */
  		return header->msgh_bits == (request | MACH_MSGH_BITS_COMPLEX) &&
  		       descriptors == 1 && size == 60;
@@ -1348,7 +1394,70 @@ index 17300d9..8762b9a 100644
  	default:
  		return false;
  	}
-@@ -607,7 +865,6 @@ mach_msg_copyin_data_vectors(
+@@ -277,6 +578,22 @@ mach_msg_receive_results_kevent(
+ 	mach_msg_option64_t option64 = self->ith_option;
+ 	ipc_kmsg_t        kmsg = self->ith_kmsg;
+ 	mach_port_seqno_t seqno = self->ith_seqno;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	const bool trace_receive = j7_mach_legacy_abi(current_task());
++	struct j7_ipc_trace trace = { .source = -1 };
++	const char *stage = self->ith_knote != ITH_KNOTE_NULL ? "receive kevent" : "receive mach";
++	if (trace_receive) {
++		trace.destination = task_pid(current_task());
++		trace.header.msgh_local_port = receiver_name;
++		if (mr == MACH_MSG_SUCCESS ||
++		    (mr == MACH_RCV_TOO_LARGE && !(option64 & MACH_RCV_LARGE))) {
++			trace.source = j7_ipc_sender_pid(kmsg);
++			trace.header.msgh_id = ikm_header(kmsg)->msgh_id;
++			trace.header.msgh_bits = ikm_header(kmsg)->msgh_bits;
++			trace.header.msgh_size = ipc_kmsg_copyout_size(kmsg, map);
++		}
++	}
++#endif
+ 
+ 	mach_msg_size_t   cpout_msg_size = 0, cpout_aux_size = 0;
+ 
+@@ -354,6 +671,11 @@ mach_msg_receive_results_kevent(
+ 		if (aux_sizep) {
+ 			*aux_sizep = cpout_aux_size;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		if (trace_receive) {
++			j7_trace_ipc(stage, &trace, msg_size, mr, 0, 0);
++		}
++#endif
+ 		return mr;
+ 	}
+ 
+@@ -374,7 +696,14 @@ mach_msg_receive_results_kevent(
+ 	context = ikm_header(kmsg)->msgh_remote_port->ip_context;
+ 
+ 	mr = ipc_kmsg_copyout(kmsg, space, map, (mach_msg_option_t)option64);
+-
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (trace_receive && mr == MACH_MSG_SUCCESS) {
++		const mach_msg_header_t *hdr = ikm_header(kmsg);
++		trace.header.msgh_bits = hdr->msgh_bits;
++		trace.header.msgh_remote_port = CAST_MACH_PORT_TO_NAME(hdr->msgh_remote_port);
++		trace.header.msgh_local_port = CAST_MACH_PORT_TO_NAME(hdr->msgh_local_port);
++	}
++#endif
+ 	trailer_size = ipc_kmsg_trailer_size((mach_msg_option_t)option64, self);
+ 
+ 	if (mr != MACH_MSG_SUCCESS) {
+@@ -429,6 +758,11 @@ mach_msg_receive_results_kevent(
+ 	self->ith_msize = msg_size;
+ 	self->ith_receiver_name = receiver_name;
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (trace_receive) {
++		j7_trace_ipc(stage, &trace, trace.header.msgh_size, mr, 0, 0);
++	}
++#endif
+ 	return mr;
+ }
+ 
+@@ -607,7 +941,6 @@ mach_msg_copyin_data_vectors(
  static TUNABLE(bool, allow_legacy_mach_msg, "allow_legacy_mach_msg", false);
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -1356,7 +1465,17 @@ index 17300d9..8762b9a 100644
  
  CA_EVENT(mach_msg_trap_event,
      CA_INT, msgh_id,
-@@ -785,6 +1042,7 @@ mach_msg_copyin_user_header(
+@@ -743,7 +1076,8 @@ mach_msg_copyin_user_header(
+ 	mach_msg_size_t         msg_size,
+ 	mach_msg_user_header_t  *header,
+ 	mach_msg_size_t         *desc_count,
+-	mach_msg_option64_t     *send_options)
++	mach_msg_option64_t     *send_options,
++	__unused pid_t          *trace_receiver)
+ {
+ 	mach_msg_size_t         len_copied;
+ 	mach_msg_size_t         descriptors;
+@@ -785,6 +1119,7 @@ mach_msg_copyin_user_header(
  		/* desc count bound check in mach_msg_trap_send() */
  	}
  
@@ -1364,7 +1483,7 @@ index 17300d9..8762b9a 100644
  	mach_msg_option64_t init_destination = 0;
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
  	task_t task = current_task();
-@@ -793,6 +1051,27 @@ mach_msg_copyin_user_header(
+@@ -793,6 +1128,27 @@ mach_msg_copyin_user_header(
  	}
  
  	const bool legacy_armv7 = j7_mach_legacy_abi(task);
@@ -1392,7 +1511,7 @@ index 17300d9..8762b9a 100644
  
  	/* Match ARMv7 MIG wire sizes and use the native destination and MIG checks. */
  	const mach_msg_size_t request_prefix = sizeof(mach_msg_user_header_t) + sizeof(NDR_record_t);
-@@ -822,6 +1101,11 @@ mach_msg_copyin_user_header(
+@@ -822,6 +1178,11 @@ mach_msg_copyin_user_header(
  	case 3609: /* thread_depress_abort */
  		known_request = msg_size == sizeof(mach_msg_user_header_t);
  		break;
@@ -1404,7 +1523,7 @@ index 17300d9..8762b9a 100644
  	case 204: /* host_processor_info */
  	case 206: /* host_get_clock_service */
  	case 3201: /* mach_port_type */
-@@ -955,13 +1239,27 @@ mach_msg_copyin_user_header(
+@@ -955,13 +1316,27 @@ mach_msg_copyin_user_header(
  		request_bits |= MACH_MSGH_BITS_COMPLEX;
  		known_request = descriptors == 1 && msg_size == 100;
  		break;
@@ -1434,7 +1553,7 @@ index 17300d9..8762b9a 100644
  	case 407: /* launchd post-fork ping, distinct from the legacy host_processors RPC */
  		if (!(user_base.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
  			known_id = false;
-@@ -972,17 +1270,6 @@ mach_msg_copyin_user_header(
+@@ -972,17 +1347,6 @@ mach_msg_copyin_user_header(
  		    msg_size == sizeof(mach_msg_user_base_t) + sizeof(mach_msg_user_port_descriptor_t);
  		destination = MACH64_SEND_MQ_CALL;
  		break;
@@ -1452,7 +1571,7 @@ index 17300d9..8762b9a 100644
  	case 137000: /* launchd internal handle_kqueue request */
  		known_request = msg_size == request_prefix + sizeof(int32_t);
  		destination = MACH64_SEND_MQ_CALL;
-@@ -1001,11 +1288,27 @@ mach_msg_copyin_user_header(
+@@ -1001,11 +1365,28 @@ mach_msg_copyin_user_header(
  		break;
  	}
  	const mach_msg_id_t request_id = user_base.header.msgh_id;
@@ -1461,6 +1580,7 @@ index 17300d9..8762b9a 100644
 -		if (j7_bootstrap_queue_message(&user_base.header, msg_size, descriptors)) {
 +		const bool user_destination = j7_mach_user_destination(task,
 +		    user_base.header.msgh_remote_port, &receiver_pid);
++		*trace_receiver = receiver_pid;
 +
 +		if (j7_bootstrap_queue_request(&user_base.header, msg_size, descriptors)) {
  			init_destination = MACH64_SEND_MQ_CALL;
@@ -1481,7 +1601,7 @@ index 17300d9..8762b9a 100644
  		}
  	}
  #endif
-@@ -1014,11 +1317,12 @@ mach_msg_copyin_user_header(
+@@ -1014,11 +1395,12 @@ mach_msg_copyin_user_header(
  		*send_options |= MACH64_MACH_MSG2 | init_destination;
  	} else if (!mach_msg_legacy_allowed(&user_base.header)) {
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
@@ -1499,7 +1619,7 @@ index 17300d9..8762b9a 100644
  		}
  #endif
  		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
-@@ -1029,7 +1333,6 @@ mach_msg_copyin_user_header(
+@@ -1029,7 +1411,6 @@ mach_msg_copyin_user_header(
  		return KERN_NOT_SUPPORTED;
  	}
  
@@ -1507,7 +1627,7 @@ index 17300d9..8762b9a 100644
  
  	/*
  	 * return message "body" as desriptor count,
-@@ -1266,6 +1569,11 @@ mach_msg_trap_receive(
+@@ -1266,6 +1647,11 @@ mach_msg_trap_receive(
  	self->ith_receiver_name = MACH_PORT_NULL;
  	self->ith_knote = ITH_KNOTE_NULL;
  
@@ -1519,7 +1639,7 @@ index 17300d9..8762b9a 100644
  	ipc_mqueue_receive(io_waitq(object),
  	    option64, max_msg_rcv_size,
  	    max_aux_rcv_size, msg_timeout,
-@@ -1302,7 +1610,7 @@ mach_msg_overwrite_trap(
+@@ -1302,7 +1688,7 @@ mach_msg_overwrite_trap(
  	struct mach_msg_overwrite_trap_args *args)
  {
  #if XNU_TARGET_OS_OSX || XNU_TARGET_OS_IOS
@@ -1528,10 +1648,11 @@ index 17300d9..8762b9a 100644
  	bool                    filter_nonfatal;
  
  	mach_vm_address_t       msg_addr = args->msg;
-@@ -1326,12 +1634,22 @@ mach_msg_overwrite_trap(
+@@ -1326,12 +1712,38 @@ mach_msg_overwrite_trap(
  	filter_nonfatal = (option32 & MACH_SEND_FILTER_NONFATAL);
  	option32 &= ~MACH_SEND_FILTER_NONFATAL;
  	mach_msg_option64_t send_options = option32;
++	pid_t trace_receiver = -1;
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
 +	const bool legacy_armv7 = j7_mach_legacy_abi(current_task());
 +	const bool bootstrap = legacy_armv7 && task_pid(current_task()) == 2 &&
@@ -1541,7 +1662,23 @@ index 17300d9..8762b9a 100644
  	KDBG(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_INFO) | DBG_FUNC_START);
  
  	if (option32 & MACH_SEND_MSG) {
- 		mr = mach_msg_copyin_user_header(msg_addr, send_size, &user_header, &desc_count, &send_options);
+-		mr = mach_msg_copyin_user_header(msg_addr, send_size, &user_header, &desc_count, &send_options);
++		mr = mach_msg_copyin_user_header(msg_addr, send_size, &user_header,
++		    &desc_count, &send_options, &trace_receiver);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		if (legacy_armv7) {
++			struct j7_ipc_trace trace = { task_pid(current_task()), trace_receiver, user_header };
++			const char *route = "send adapter legacy";
++			if (mr != MACH_MSG_SUCCESS) {
++				route = "send adapter reject";
++			} else if (send_options & MACH64_SEND_MQ_CALL) {
++				route = "send adapter mq";
++			} else if (send_options & MACH64_SEND_KOBJECT_CALL) {
++				route = "send adapter kobject";
++			}
++			j7_trace_ipc(route, &trace, send_size, mr, 0, 0);
++		}
++#endif
  		if (mr != MACH_MSG_SUCCESS) {
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
 +			if (legacy_armv7 && j7_iokit_id(user_header.msgh_id)) {
@@ -1551,7 +1688,20 @@ index 17300d9..8762b9a 100644
  			return mr;
  		}
  	}
-@@ -1365,12 +1683,28 @@ mach_msg_overwrite_trap(
+@@ -1341,6 +1753,12 @@ mach_msg_overwrite_trap(
+ 		mr = mach_msg_trap_send(msg_addr, 0, send_options,
+ 		    msg_timeout, priority, filter_nonfatal,
+ 		    user_header, send_size, 0, desc_count);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		if (legacy_armv7) {
++			struct j7_ipc_trace trace = { task_pid(current_task()), trace_receiver, user_header };
++			j7_trace_ipc("send result", &trace, send_size, mr, 0, 0);
++		}
++#endif
+ 	}
+ 
+ 	/* If send failed, skip receive */
+@@ -1365,12 +1783,28 @@ mach_msg_overwrite_trap(
  		if (rcv_msg_addr != 0) {
  			msg_addr = rcv_msg_addr;
  		}
@@ -1777,10 +1927,10 @@ index b4d1276..2167784 100644
  		require_ip_active(port);
  		port->ip_messages.imq_seqno++;
 diff --git a/osfmk/ipc/ipc_kmsg.h b/osfmk/ipc/ipc_kmsg.h
-index b176063..0121757 100644
+index b176063..843eddd 100644
 --- a/osfmk/ipc/ipc_kmsg.h
 +++ b/osfmk/ipc/ipc_kmsg.h
-@@ -84,6 +84,12 @@
+@@ -84,6 +84,24 @@
  #include <ipc/ipc_object.h>
  #include <sys/kdebug.h>
  
@@ -1788,6 +1938,18 @@ index b176063..0121757 100644
 +/* Set only by the ARMv7 legacy trap after resolving an ordinary user port. */
 +#define MACH64_SEND_J7_ARMV7_USER 0x0800000000000000ull
 +extern task_t j7_ipc_receiver_locked(ipc_port_t port);
++
++/* Names are local to the space named by the trace stage. */
++struct j7_ipc_trace {
++	pid_t source;
++	pid_t destination;
++	mach_msg_user_header_t header;
++};
++
++extern bool j7_mach_legacy_abi(task_t task);
++extern pid_t j7_ipc_sender_pid(ipc_kmsg_t kmsg);
++extern void j7_trace_ipc(const char *stage, const struct j7_ipc_trace *trace,
++    mach_msg_size_t size, mach_msg_return_t result, unsigned int depth, unsigned int knote);
 +#endif
 +
  /*
@@ -1913,3 +2075,76 @@ index 242233a..7651f0a 100644
  	ledger_t                t_ledger;
  	ledger_t                t_threadledger; /* per thread ledger */
  	ledger_t                t_bankledger;                /* ledger to charge someone */
+diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
+index 503f025..d2135ce 100644
+--- a/osfmk/ipc/ipc_mqueue.c
++++ b/osfmk/ipc/ipc_mqueue.c
+@@ -609,6 +609,19 @@ ipc_mqueue_post(
+ 	boolean_t destroy_msg = FALSE;
+ 
+ 	ipc_kmsg_trace_send(kmsg, option);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	const bool trace_queue = j7_mach_legacy_abi(current_task());
++	struct j7_ipc_trace trace = { .destination = -1 };
++	const char *post = "send queued";
++	unsigned int depth = 0, knote = 0;
++	if (trace_queue) {
++		const mach_msg_header_t *hdr = ikm_header(kmsg);
++		trace.source = j7_ipc_sender_pid(kmsg);
++		trace.header.msgh_id = hdr->msgh_id;
++		trace.header.msgh_bits = hdr->msgh_bits;
++		trace.header.msgh_size = hdr->msgh_size;
++	}
++#endif
+ 
+ 	/*
+ 	 *	While the msg queue is locked, we have control of the
+@@ -624,6 +637,16 @@ ipc_mqueue_post(
+ 		goto out_unlock;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (trace_queue) {
++		task_t task = j7_ipc_receiver_locked(port);
++		if (task != TASK_NULL) {
++			trace.destination = task_pid(task);
++			trace.header.msgh_local_port = mqueue->imq_receiver_name;
++			knote = ipc_port_has_klist(port);
++		}
++	}
++#endif
+ 	for (;;) {
+ 		thread_t receiver;
+ 		mach_msg_size_t msize, asize;
+@@ -739,6 +762,9 @@ ipc_mqueue_post(
+ 
+ 			/* we didn't need our reserved spot in the queue */
+ 			ipc_mqueue_release_msgcount(mqueue);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++			post = "send handoff";
++#endif
+ 
+ #if MACH_FLIPC
+ 			if (MACH_NODE_VALID(node) && FPORT_VALID(mqueue->imq_fport)) {
+@@ -762,10 +788,21 @@ ipc_mqueue_post(
+ 	}
+ 
+ out_unlock:
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (trace_queue && !destroy_msg) {
++		depth = mqueue->imq_msgcount;
++	}
++#endif
+ 	/* clear the waitq boost we may have been given */
+ 	waitq_clear_promotion_locked(waitq, current_thread());
+ 	waitq_unlock(waitq);
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (trace_queue) {
++		j7_trace_ipc(destroy_msg ? "send dropped" : post, &trace,
++		    trace.header.msgh_size, destroy_msg ? MACH_SEND_INVALID_DEST : MACH_MSG_SUCCESS, depth, knote);
++	}
++#endif
+ 	if (destroy_msg) {
+ 		ipc_kmsg_destroy(kmsg, IPC_KMSG_DESTROY_ALL);
+ 	}
