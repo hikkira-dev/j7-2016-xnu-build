@@ -1212,10 +1212,10 @@ index 17300d9..fbac9da 100644
 +	       strcmp(comm, "syslogd") == 0;
 +}
 +
-+pid_t
++int
 +j7_ipc_sender_pid(ipc_kmsg_t kmsg)
 +{
-+	return (pid_t)ipc_kmsg_get_trailer(kmsg, false)->msgh_audit.val[5];
++	return (int)ipc_kmsg_get_trailer(kmsg, false)->msgh_audit.val[5];
 +}
 +
 +void
@@ -1941,13 +1941,13 @@ index b176063..843eddd 100644
 +
 +/* Names are local to the space named by the trace stage. */
 +struct j7_ipc_trace {
-+	pid_t source;
-+	pid_t destination;
++	int source;
++	int destination;
 +	mach_msg_user_header_t header;
 +};
 +
 +extern bool j7_mach_legacy_abi(task_t task);
-+extern pid_t j7_ipc_sender_pid(ipc_kmsg_t kmsg);
++extern int j7_ipc_sender_pid(ipc_kmsg_t kmsg);
 +extern void j7_trace_ipc(const char *stage, const struct j7_ipc_trace *trace,
 +    mach_msg_size_t size, mach_msg_return_t result, unsigned int depth, unsigned int knote);
 +#endif
@@ -2087,7 +2087,7 @@ index 503f025..d2135ce 100644
 +	const bool trace_queue = j7_mach_legacy_abi(current_task());
 +	struct j7_ipc_trace trace = { .destination = -1 };
 +	const char *post = "send queued";
-+	unsigned int depth = 0, knote = 0;
++	unsigned int depth = 0, has_knote = 0;
 +	if (trace_queue) {
 +		const mach_msg_header_t *hdr = ikm_header(kmsg);
 +		trace.source = j7_ipc_sender_pid(kmsg);
@@ -2109,7 +2109,7 @@ index 503f025..d2135ce 100644
 +		if (task != TASK_NULL) {
 +			trace.destination = task_pid(task);
 +			trace.header.msgh_local_port = mqueue->imq_receiver_name;
-+			knote = ipc_port_has_klist(port);
++			has_knote = ipc_port_has_klist(port);
 +		}
 +	}
 +#endif
@@ -2142,7 +2142,7 @@ index 503f025..d2135ce 100644
 +#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
 +	if (trace_queue) {
 +		j7_trace_ipc(destroy_msg ? "send dropped" : post, &trace,
-+		    trace.header.msgh_size, destroy_msg ? MACH_SEND_INVALID_DEST : MACH_MSG_SUCCESS, depth, knote);
++		    trace.header.msgh_size, destroy_msg ? MACH_SEND_INVALID_DEST : MACH_MSG_SUCCESS, depth, has_knote);
 +	}
 +#endif
  	if (destroy_msg) {
