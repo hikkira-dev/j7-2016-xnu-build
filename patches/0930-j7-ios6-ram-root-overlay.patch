@@ -1012,7 +1012,7 @@ index 23ee4d5..1c404ec 100644
  	return error;
  }
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 17300d9..0398e3d 100644
+index 17300d9..74c33df 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -104,6 +104,7 @@
@@ -1023,14 +1023,14 @@ index 17300d9..0398e3d 100644
  #include <ipc/ipc_space.h>
  #include <ipc/ipc_entry.h>
  #include <ipc/ipc_importance.h>
-@@ -114,6 +115,7 @@
+@@ -120,6 +121,7 @@
  
- #include <sys/kdebug.h>
- #include <sys/proc_ro.h>
-+#include <sys/proc.h>
- #include <sys/codesign.h>
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ extern void j7_trace_mach_send(mach_msg_id_t id);
++extern void proc_name(int pid, char *buf, int size);
  
- #include <libkern/coreanalytics/coreanalytics.h>
+ static bool
+ j7_mach_legacy_abi(task_t task)
 @@ -130,12 +132,150 @@ j7_mach_legacy_abi(task_t task)
  }
  
