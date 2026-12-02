@@ -1,0 +1,48 @@
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index 1fbeedd..4ec736e 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -264,11 +264,13 @@ j7_trace_iokit_result(mach_msg_id_t id, mach_msg_return_t result, bool received,
+  * Native copyin resolves the right again and validates that class.
+  */
+ static int
+-j7_mach_destination_type(task_t sender, mach_port_name_t name, pid_t *pid)
++j7_mach_destination_type(task_t sender, mach_port_name_t name, pid_t *pid,
++    kern_return_t *lookup_result)
+ {
+ 	ipc_entry_bits_t bits;
+ 	ipc_object_t object;
+-	if (ipc_right_lookup_read(sender->itk_space, name, &bits, &object) != KERN_SUCCESS) {
++	*lookup_result = ipc_right_lookup_read(sender->itk_space, name, &bits, &object);
++	if (*lookup_result != KERN_SUCCESS) {
+ 		return -1;
+ 	}
+ 
+@@ -1443,9 +1445,10 @@ mach_msg_copyin_user_header(
+ 	const mach_msg_id_t request_id = user_base.header.msgh_id;
+ 	pid_t receiver_pid = -1;
+ 	int destination_type = -1;
++	kern_return_t lookup_result = KERN_FAILURE;
+ 	if (legacy_armv7) {
+ 		destination_type = j7_mach_destination_type(task,
+-		    user_base.header.msgh_remote_port, &receiver_pid);
++		    user_base.header.msgh_remote_port, &receiver_pid, &lookup_result);
+ 		*trace_receiver = receiver_pid;
+ 
+ 		if (j7_bootstrap_queue_request(&user_base.header, msg_size, descriptors)) {
+@@ -1482,11 +1485,10 @@ mach_msg_copyin_user_header(
+ 	} else if (!mach_msg_legacy_allowed(&user_base.header)) {
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 		if (legacy_armv7) {
+-			j7_trace_mach_destination("unknown", &user_base.header, msg_size,
+-			    descriptors, receiver_pid, destination_type);
+-			if (!known_id) {
+-				return MACH_SEND_INVALID_OPTIONS;
+-			}
++			printf("J7 legacy reject pid=%d id=%#x bits=%#x size=%u port=%#x lookup=%#x kotype=%d\n",
++			    task_pid(task), (unsigned int)request_id, header->msgh_bits, msg_size,
++			    header->msgh_remote_port, (unsigned int)lookup_result, destination_type);
++			return MACH_SEND_INVALID_OPTIONS;
+ 		}
+ #endif
+ 		mach_port_guard_exception(user_base.header.msgh_id, 0, 0, kGUARD_EXC_INVALID_OPTIONS);
