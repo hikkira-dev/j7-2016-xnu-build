@@ -2584,7 +2584,7 @@ index 0fc2bce..debcfb6 100644
 +		/* This idle thread never entered userspace or exported a thread port. */
 +		pthread_functions->workq_destroy_threadstack(p, vmap, uth->uu_workq_stackaddr);
 +		workq_thread_terminate(p, uth);
-+		(void)thread_terminate_internal(th);
++		(void)thread_terminate(th);
 +		thread_bootstrap_return();
 +	}
 +#endif
