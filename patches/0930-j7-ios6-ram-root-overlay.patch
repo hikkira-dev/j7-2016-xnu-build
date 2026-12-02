@@ -328,10 +328,10 @@ index 56e9809..fae4248 100644
  		devfs_make_node(makedev(cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
  		emmc_ready = true;
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 9087a0c..4a4d032 100644
+index 9087a0c..6bbc2c2 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -30,6 +30,21 @@
+@@ -30,6 +30,22 @@
  #include <sys/kauth.h>
  #include <sys/bitstring.h>
  
@@ -348,16 +348,73 @@ index 9087a0c..4a4d032 100644
 +#include <sys/stat.h>
 +#include <sys/vnode.h>
 +#include <os/atomic_private.h>
++#include <pthread/workqueue_internal.h>
 +#endif
 +
  #include <security/audit/audit.h>
  
  #if CONFIG_MACF
-@@ -46,6 +61,484 @@ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * p
+@@ -46,6 +62,540 @@ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * p
  
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
  extern void j7_trace_bsd_syscall(proc_t p, unsigned int code);
 +static _Atomic int j7_job_plist_fd = -1;
++
++/* Reserve two lines per call, including calls that park without returning. */
++static _Atomic unsigned int j7_workqueue_trace_calls;
++#define J7_WORKQUEUE_TRACE_CALLS 75
++
++static unsigned int
++j7_workqueue_trace_begin(proc_t proc, unsigned int code, const void *args)
++{
++	if (code != SYS_bsdthread_register && code != SYS_bsdthread_create &&
++	    code != SYS_workq_open && code != SYS_workq_kernreturn) {
++		return 0;
++	}
++
++	int ios_init = 0;
++	if (os_atomic_load(&j7_workqueue_trace_calls, relaxed) >= J7_WORKQUEUE_TRACE_CALLS ||
++	    !PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) || ios_init != 1) {
++		return 0;
++	}
++
++	unsigned int seq = os_atomic_inc_orig(&j7_workqueue_trace_calls, relaxed) + 1;
++	if (seq > J7_WORKQUEUE_TRACE_CALLS) {
++		return 0;
++	}
++
++	int pid = proc_pid(proc);
++	const char *comm = proc->p_comm;
++	switch (code) {
++	case SYS_bsdthread_register: {
++		const struct bsdthread_register_args *reg = args;
++		printf("J7 wq #%u %s[%d] bsdthread_register start=%llx wqthread=%llx size=%u hint=%llx target=%llx dispatchq=%x tsd=%x\n",
++		    seq, comm, pid, (unsigned long long)reg->threadstart,
++		    (unsigned long long)reg->wqthread, reg->flags,
++		    (unsigned long long)reg->stack_addr_hint, (unsigned long long)reg->targetconc_ptr,
++		    reg->dispatchqueue_offset, reg->tsd_offset);
++		break;
++	}
++	case SYS_bsdthread_create: {
++		const struct bsdthread_create_args *create = args;
++		printf("J7 wq #%u %s[%d] bsdthread_create func=%llx arg=%llx stack=%llx pthread=%llx flags=%x\n",
++		    seq, comm, pid, (unsigned long long)create->func, (unsigned long long)create->func_arg,
++		    (unsigned long long)create->stack, (unsigned long long)create->pthread, create->flags);
++		break;
++	}
++	case SYS_workq_open:
++		printf("J7 wq #%u %s[%d] workq_open\n", seq, comm, pid);
++		break;
++	case SYS_workq_kernreturn: {
++		const struct workq_kernreturn_args *wq = args;
++		printf("J7 wq #%u %s[%d] workq_kernreturn options=%#x item=%llx affinity=%d prio=%#x\n",
++		    seq, comm, pid, (unsigned int)wq->options, (unsigned long long)wq->item,
++		    wq->affinity, (unsigned int)wq->prio);
++		break;
++	}
++	}
++	return seq;
++}
 +
 +static bool
 +j7_job_contains(const char *data, size_t length, const char *marker, size_t size)
@@ -838,7 +895,16 @@ index 9087a0c..4a4d032 100644
  #endif
  
  static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
-@@ -221,15 +714,43 @@ unix_syscall(
+@@ -213,6 +763,8 @@ unix_syscall(
+ 	bool legacy_pthread = (code == SYS_bsdthread_register || code == SYS_bsdthread_create) &&
+ 	    is_saved_state32(state) &&
+ 	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++	const unsigned int workqueue_trace = is_saved_state32(state) ?
++	    j7_workqueue_trace_begin(proc, code, &uthread->uu_arg[0]) : 0;
+ 	if (legacy_pthread && code == SYS_bsdthread_register) {
+ 		struct bsdthread_register_args *args = (void *)&uthread->uu_arg[0];
+ 
+@@ -221,15 +773,50 @@ unix_syscall(
  		args->targetconc_ptr = USER_ADDR_NULL;
  		args->tsd_offset = 0;
  	}
@@ -859,6 +925,13 @@ index 9087a0c..4a4d032 100644
  	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (workqueue_trace != 0) {
++		printf("J7 wq #%u %s[%d] sc=%u errno=%d rc=%d registered=%d wqthread=%d queue=%d\n",
++		    workqueue_trace, proc->p_comm, pid, (unsigned int)code, error,
++		    error == 0 ? uthread->uu_rval[0] : -1,
++		    (proc->p_lflag & P_LREGISTER) != 0, proc->p_wqthread != 0,
++		    proc_get_wqptr(proc) != NULL);
++	}
 +	if (bootstrap_wait) {
 +		printf("J7 bootstrap: BSD end sc=%u err=%d rc=%d\n", (unsigned int)code,
 +		    error, error == 0 ? uthread->uu_rval[0] : -1);
@@ -2448,3 +2521,206 @@ index 596729c..89ec0ab 100644
  static_assert(offsetof(struct waitq, waitq_sellinks) ==
      offsetof(struct waitq, waitq_links));
  static_assert(offsetof(struct waitq_sellink, wql_next) ==
+diff --git a/bsd/pthread/pthread_workqueue.c b/bsd/pthread/pthread_workqueue.c
+index 0fc2bce..debcfb6 100644
+--- a/bsd/pthread/pthread_workqueue.c
++++ b/bsd/pthread/pthread_workqueue.c
+@@ -81,6 +81,45 @@
+ 
+ #include <os/log.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <pexpert/pexpert.h>
++
++bool j7_workqueue_legacy_abi(proc_t p);
++uint32_t j7_workqueue_legacy_flags(uint32_t flags);
++
++static const thread_qos_t j7_workqueue_qos[] = {
++	[WORKQUEUE_HIGH_PRIOQUEUE] = THREAD_QOS_USER_INTERACTIVE,
++	[WORKQUEUE_DEFAULT_PRIOQUEUE] = THREAD_QOS_LEGACY,
++	[WORKQUEUE_LOW_PRIOQUEUE] = THREAD_QOS_UTILITY,
++	[WORKQUEUE_BG_PRIOQUEUE] = THREAD_QOS_BACKGROUND,
++};
++
++bool
++j7_workqueue_legacy_abi(proc_t p)
++{
++	int ios_init = 0;
++	return !proc_is64bit_data(p) &&
++	       PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1;
++}
++
++uint32_t
++j7_workqueue_legacy_flags(uint32_t flags)
++{
++	uint32_t bucket = WORKQUEUE_DEFAULT_PRIOQUEUE;
++	if (flags & WQ_FLAG_THREAD_PRIO_QOS) {
++		uint32_t qos = flags & WQ_FLAG_THREAD_PRIO_MASK;
++		for (uint32_t i = 0; i < sizeof(j7_workqueue_qos) / sizeof(j7_workqueue_qos[0]); i++) {
++			if (j7_workqueue_qos[i] == qos) {
++				bucket = i;
++				break;
++			}
++		}
++	}
++	return bucket | WQ_FLAG_THREAD_NEWSPI |
++	       (flags & (WQ_FLAG_THREAD_REUSE | WQ_FLAG_THREAD_OVERCOMMIT));
++}
++#endif
++
+ static void workq_unpark_continue(void *uth, wait_result_t wr) __dead2;
+ static void workq_schedule_creator(proc_t p, struct workqueue *wq,
+     workq_kern_threadreq_flags_t flags);
+@@ -1152,6 +1191,20 @@ workq_unpark_for_death_and_unlock(proc_t p, struct workqueue *wq,
+ 	thread_t th = get_machthread(uth);
+ 	vm_map_t vmap = get_task_map(proc_task(p));
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (j7_workqueue_legacy_abi(p)) {
++		/* 10B329 runs its pthread cleanup when THREAD_RETURN returns. */
++		if (!first_use) {
++			unix_syscall_return(0);
++		}
++		/* This idle thread never entered userspace or exported a thread port. */
++		pthread_functions->workq_destroy_threadstack(p, vmap, uth->uu_workq_stackaddr);
++		workq_thread_terminate(p, uth);
++		(void)thread_terminate_internal(th);
++		thread_bootstrap_return();
++	}
++#endif
++
+ 	if (!first_use) {
+ 		flags |= WQ_FLAG_THREAD_REUSE;
+ 	}
+@@ -1290,6 +1343,10 @@ workq_push_idle_thread(proc_t p, struct workqueue *wq, struct uthread *uth,
+ 	wq->wq_thidlecount = cur_idle;
+ 
+ 	if (cur_idle >= wq_death_max_load && tail &&
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	    /* An iOS 6 worker uses its saved user stack when retiring. */
++	    !j7_workqueue_legacy_abi(p) &&
++#endif
+ 	    tail->uu_save.uus_workq_park_data.has_stack) {
+ 		uth->uu_save.uus_workq_park_data.has_stack = false;
+ 		TAILQ_INSERT_TAIL(&wq->wq_thidlelist, uth, uu_workq_entry);
+@@ -3444,6 +3501,16 @@ workq_kernreturn(struct proc *p, struct workq_kernreturn_args *uap, int32_t *ret
+ 		 * arg2 = number of threads to start
+ 		 * arg3 = priority
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		uint32_t legacy = (uint32_t)arg3;
++		uint32_t bucket = legacy & ~WQ_FLAG_THREAD_OVERCOMMIT;
++		if (bucket < sizeof(j7_workqueue_qos) / sizeof(j7_workqueue_qos[0]) &&
++		    j7_workqueue_legacy_abi(p)) {
++			unsigned long flags = (legacy & WQ_FLAG_THREAD_OVERCOMMIT) ?
++			    _PTHREAD_PRIORITY_OVERCOMMIT_FLAG : 0;
++			arg3 = (int)_pthread_priority_make_from_thread_qos(j7_workqueue_qos[bucket], 0, flags);
++		}
++#endif
+ 		error = workq_reqthreads(p, arg2, arg3, false);
+ 		break;
+ 	}
+diff --git a/bsd/pthread/sweet_libpthread/kern/kern_support.c b/bsd/pthread/sweet_libpthread/kern/kern_support.c
+index d8b2576..152545b 100644
+--- a/bsd/pthread/sweet_libpthread/kern/kern_support.c
++++ b/bsd/pthread/sweet_libpthread/kern/kern_support.c
+@@ -107,6 +107,8 @@ extern void panic(const char *string, ...) __printflike(1,2) __dead2;
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ #include <pexpert/pexpert.h>
+ #include <sys/proc.h>
++extern bool j7_workqueue_legacy_abi(proc_t p);
++extern uint32_t j7_workqueue_legacy_flags(uint32_t flags);
+ #endif
+ 
+ #ifndef WQ_SETUP_EXIT_THREAD
+@@ -735,13 +737,25 @@ _bsdthread_register(struct proc *p,
+ 
+ #pragma mark - Workqueue Thread Support
+ 
++static vm_size_t
++workq_pthread_offset(proc_t p __unused)
++{
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	/* 10B329 places pthread_t directly above its 512 KiB stack. */
++	if (j7_workqueue_legacy_abi(p)) {
++		return 0;
++	}
++#endif
++	return PTHREAD_T_OFFSET;
++}
++
+ static mach_vm_size_t
+ workq_thread_allocsize(proc_t p, vm_map_t wq_map,
+ 		mach_vm_size_t *guardsize_out)
+ {
+ 	mach_vm_size_t guardsize = vm_map_page_size(wq_map);
+ 	mach_vm_size_t pthread_size = vm_map_round_page_mask(
+-			pthread_kern->proc_get_pthsize(p) + PTHREAD_T_OFFSET,
++			pthread_kern->proc_get_pthsize(p) + workq_pthread_offset(p),
+ 			vm_map_page_mask(wq_map));
+ 	if (guardsize_out) *guardsize_out = guardsize;
+ 	return guardsize + PTH_DEFAULT_STACKSIZE + pthread_size;
+@@ -796,14 +810,14 @@ workq_destroy_threadstack(proc_t p, vm_map_t vmap, mach_vm_offset_t stackaddr)
+ }
+ 
+ void
+-workq_markfree_threadstack(proc_t OS_UNUSED p, thread_t OS_UNUSED th,
++workq_markfree_threadstack(proc_t p, thread_t OS_UNUSED th,
+ 		vm_map_t vmap, user_addr_t stackaddr)
+ {
+ 	// Keep this in sync with workq_setup_thread()
+ 	const vm_size_t       guardsize = vm_map_page_size(vmap);
+ 	const user_addr_t     freeaddr = (user_addr_t)stackaddr + guardsize;
+ 	const vm_map_offset_t freesize = vm_map_trunc_page_mask(
+-			(PTH_DEFAULT_STACKSIZE + guardsize + PTHREAD_T_OFFSET) - 1,
++			(PTH_DEFAULT_STACKSIZE + guardsize + workq_pthread_offset(p)) - 1,
+ 			vm_map_page_mask(vmap)) - guardsize;
+ 
+ 	__assert_only kern_return_t kr = mach_vm_behavior_set(vmap, freeaddr,
+@@ -828,13 +842,13 @@ workq_thread_set_top_addr(struct workq_thread_addrs *th_addrs, user_addr_t addr)
+ }
+ 
+ static void
+-workq_thread_get_addrs(vm_map_t map, user_addr_t stackaddr,
++workq_thread_get_addrs(proc_t p, vm_map_t map, user_addr_t stackaddr,
+ 					   struct workq_thread_addrs *th_addrs)
+ {
+ 	const vm_size_t guardsize = vm_map_page_size(map);
+ 
+ 	th_addrs->self = (user_addr_t)(stackaddr + PTH_DEFAULT_STACKSIZE +
+-			guardsize + PTHREAD_T_OFFSET);
++			guardsize + workq_pthread_offset(p));
+ 	workq_thread_set_top_addr(th_addrs, th_addrs->self);
+ 	th_addrs->stack_bottom = (user_addr_t)(stackaddr + guardsize);
+ }
+@@ -995,7 +1009,7 @@ workq_setup_thread(proc_t p, thread_t th, vm_map_t map, user_addr_t stackaddr,
+ 	user_addr_t kevent_list = 0;
+ 	int kevent_count = 0;
+ 
+-	workq_thread_get_addrs(map, stackaddr, &th_addrs);
++	workq_thread_get_addrs(p, map, stackaddr, &th_addrs);
+ 
+ 	if (first_use) {
+ 		uint32_t tsd_offset = pthread_kern->proc_get_pthread_tsd_offset(p);
+@@ -1021,6 +1035,12 @@ workq_setup_thread(proc_t p, thread_t th, vm_map_t map, user_addr_t stackaddr,
+ 		vm_fault(map, th_page, VM_PROT_READ | VM_PROT_WRITE, FALSE, THREAD_UNINT, NULL, 0);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (j7_workqueue_legacy_abi(p)) {
++		/* r3 stays zero. 10B329 expects an item, not an inline kevent list. */
++		upcall_flags = j7_workqueue_legacy_flags(upcall_flags);
++	}
++#endif
+ 	if (setup_flags & WQ_SETUP_EXIT_THREAD) {
+ 		kevent_count = WORKQ_EXIT_THREAD_NKEVENT;
+ 	} else if (upcall_flags & WQ_FLAG_THREAD_KEVENT) {
+@@ -1049,7 +1069,7 @@ workq_handle_stack_events(proc_t p, thread_t th, vm_map_t map,
+ 	int kevent_count = 0, error;
+ 	__assert_only kern_return_t kr;
+ 
+-	workq_thread_get_addrs(map, stackaddr, &th_addrs);
++	workq_thread_get_addrs(p, map, stackaddr, &th_addrs);
+ 
+ 	unsigned int flags = KEVENT_FLAG_STACK_DATA | KEVENT_FLAG_IMMEDIATE |
+ 			KEVENT_FLAG_PARKING;
