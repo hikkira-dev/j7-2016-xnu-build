@@ -1,0 +1,219 @@
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index 9de68e1..6a0d62b 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -652,6 +652,11 @@ dofilewrite(vfs_context_t ctx, struct fileproc *fp,
+ 	return fp_writev(ctx, fp, uio, flags, retval);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++extern void j7_trace_write_payload(proc_t p, int fd, struct socket *so,
++    const struct sockaddr *to, uio_t uio);
++#endif
++
+ static int
+ writev_internal(struct proc *p, int fd, uio_t uio, int flags,
+     guardid_t *puguard, user_ssize_t *retval)
+@@ -660,6 +665,11 @@ writev_internal(struct proc *p, int fd, uio_t uio, int flags,
+ 	struct vfs_context context;
+ 	int error;
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (fd == 2) {
++		j7_trace_write_payload(p, fd, NULL, NULL, uio);
++	}
++#endif
+ 	if ((error = preparefilewrite(p, &fp, fd, flags & FOF_OFFSET, puguard))) {
+ 		*retval = 0;
+ 		return error;
+@@ -668,6 +678,11 @@ writev_internal(struct proc *p, int fd, uio_t uio, int flags,
+ 	context = *(vfs_context_current());
+ 	context.vc_ucred = fp->fp_glob->fg_cred;
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (fd != 2 && fp->f_type == DTYPE_SOCKET) {
++		j7_trace_write_payload(p, fd, (struct socket *)fp_get_data(fp), NULL, uio);
++	}
++#endif
+ 	error = fp_writev(&context, fp, uio, flags, retval);
+ 
+ 	fp_drop(p, fd, fp, 0);
+diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
+index f2bd38e..8767164 100644
+--- a/bsd/kern/uipc_syscalls.c
++++ b/bsd/kern/uipc_syscalls.c
+@@ -87,6 +87,9 @@
+ #include <sys/socketvar.h>
+ #include <sys/kernel.h>
+ #include <sys/uio_internal.h>
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <sys/un.h>
++#endif
+ #include <sys/kauth.h>
+ #include <kern/task.h>
+ #include <sys/priv.h>
+@@ -157,7 +160,7 @@ __CCT_DECLARE_CONSTRAINED_PTR_TYPE(struct user64_timeval, user64_timeval, __CCT_
+ __CCT_DECLARE_CONSTRAINED_PTR_TYPE(struct user32_timeval, user32_timeval, __CCT_REF);
+ 
+ static int sendit(proc_ref_t, socket_ref_t, user_msghdr_ref_t, uio_t,
+-    int, int32_ref_t );
++    int, int32_ref_t, int);
+ static int recvit(proc_ref_t, int, user_msghdr_ref_t, uio_t, user_addr_t,
+     int32_ref_t);
+ static int connectit(socket_ref_t, sockaddr_ref_t);
+@@ -1280,9 +1283,102 @@ free1:
+  *	<pru_sosend>:???		[value from so_error]
+  *	sockargs:???
+  */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++extern bool j7_mach_legacy_abi(task_t task);
++void j7_trace_write_payload(proc_t p, int fd, struct socket *so,
++    const struct sockaddr *to, uio_t uio);
++
++static bool
++j7_syslog_address(const struct sockaddr *address)
++{
++	const size_t offset = offsetof(struct sockaddr_un, sun_path);
++	if (address == NULL || address->sa_family != AF_UNIX ||
++	    address->sa_len <= offset || address->sa_len > sizeof(struct sockaddr_un)) {
++		return false;
++	}
++
++	const struct sockaddr_un *sun = (const struct sockaddr_un *)address;
++	const size_t length = strnlen(sun->sun_path, address->sa_len - offset);
++	return (length == sizeof("/var/run/syslog") - 1 &&
++	       memcmp(sun->sun_path, "/var/run/syslog", length) == 0) ||
++	       (length == sizeof("/private/var/run/syslog") - 1 &&
++	       memcmp(sun->sun_path, "/private/var/run/syslog", length) == 0);
++}
++
++void
++j7_trace_write_payload(proc_t p, int fd, struct socket *so,
++    const struct sockaddr *to, uio_t uio)
++{
++	if (!j7_mach_legacy_abi(current_task()) || uio_resid(uio) <= 0) {
++		return;
++	}
++
++	const bool stderr_write = so == NULL && fd == 2;
++	if (!stderr_write) {
++		if (so == NULL || SOCK_DOM(so) != AF_UNIX) {
++			return;
++		}
++		struct sockaddr *peer = NULL;
++		int error = 0;
++		if (to == NULL) {
++			socket_lock(so, 1);
++			error = so->so_proto->pr_usrreqs->pru_peeraddr(so, &peer);
++			socket_unlock(so, 1);
++		}
++		const bool is_syslog = error == 0 && j7_syslog_address(to != NULL ? to : peer);
++		if (peer != NULL) {
++			free_sockaddr(peer);
++		}
++		if (!is_syslog) {
++			return;
++		}
++	}
++
++	/* Match the two streams separately so syslog traffic cannot exhaust stderr. */
++	uint8_t *lines = stderr_write ? &p->p_j7_stderr_lines : &p->p_j7_syslog_lines;
++	proc_lock(p);
++	const bool log = *lines < 32;
++	if (log) {
++		++*lines;
++	}
++	proc_unlock(p);
++	if (!log) {
++		return;
++	}
++
++	unsigned char text[161];
++	size_t count = 0;
++	for (int i = 0; i < uio_iovcnt(uio) && count < sizeof(text) - 1; i++) {
++		user_addr_t base;
++		user_size_t len;
++		if (uio_getiov(uio, i, &base, &len) != 0) {
++			break;
++		}
++		size_t bytes = (size_t)MIN(len, sizeof(text) - 1 - count);
++		if (bytes != 0 && copyin(base, text + count, bytes) != 0) {
++			break;
++		}
++		count += bytes;
++	}
++	if (count == 0) {
++		return;
++	}
++
++	for (size_t i = 0; i < count; i++) {
++		if (text[i] < 0x20 || text[i] > 0x7e) {
++			text[i] = ' ';
++		}
++	}
++	text[count] = '\0';
++	printf("J7 text %s[%d] fd=%d target=%s bytes=%zu/%lld %s\n",
++	    p->p_comm, proc_getpid(p), fd, stderr_write ? "stderr" : "syslog",
++	    count, (long long)uio_resid(uio), (char *)text);
++}
++#endif
++
+ static int
+ sendit(proc_ref_t p, struct socket *so, user_msghdr_ref_t mp, uio_t uiop,
+-    int flags, int32_ref_t retval)
++    int flags, int32_ref_t retval, __unused int sendto_fd)
+ {
+ 	mbuf_ref_t  control = NULL;
+ 	struct sockaddr_storage ss;
+@@ -1339,6 +1435,11 @@ sendit(proc_ref_t p, struct socket *so, user_msghdr_ref_t mp, uio_t uiop,
+ 	}
+ #endif /* MAC_SOCKET_SUBSET */
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (sendto_fd >= 0) {
++		j7_trace_write_payload(p, sendto_fd, so, to, uiop);
++	}
++#endif
+ 	len = uio_resid(uiop);
+ 	error = so->so_proto->pr_usrreqs->pru_sosend(so, to, uiop, 0,
+ 	    control, flags);
+@@ -1427,7 +1528,7 @@ sendto_nocancel(proc_ref_t p,
+ 	if (so == NULL) {
+ 		error = EBADF;
+ 	} else {
+-		error = sendit(p, so, &msg, auio, uap->flags, retval);
++		error = sendit(p, so, &msg, auio, uap->flags, retval, uap->s);
+ 	}
+ 
+ 	file_drop(uap->s);
+@@ -1562,7 +1663,7 @@ sendmsg_nocancel(proc_ref_t p, struct sendmsg_nocancel_args *uap,
+ 	if (so == NULL) {
+ 		error = EBADF;
+ 	} else {
+-		error = sendit(p, so, &user_msg, auio, uap->flags, retval);
++		error = sendit(p, so, &user_msg, auio, uap->flags, retval, -1);
+ 	}
+ 	file_drop(uap->s);
+ done:
+@@ -1737,7 +1838,7 @@ sendmsg_x(proc_ref_t p, struct sendmsg_x_args *uap, user_ssize_t *retval)
+ 			user_msg.msg_name = mp->msg_name;
+ 
+ 			error = sendit(p, so, &user_msg, auio, uap->flags,
+-			    &tmpval);
++			    &tmpval, -1);
+ 			if (error != 0) {
+ 				break;
+ 			}
+diff --git a/bsd/sys/proc_internal.h b/bsd/sys/proc_internal.h
+index 8cf2d78..97a62b2 100644
+--- a/bsd/sys/proc_internal.h
++++ b/bsd/sys/proc_internal.h
+@@ -485,6 +485,8 @@ struct proc {
+ 	/* Zero means unobserved. Recorded syscall numbers and Mach IDs are stored plus one. */
+ 	_Atomic uint32_t p_j7_last_syscall;
+ 	_Atomic uint64_t p_j7_last_mach_send;
++	uint8_t p_j7_stderr_lines;
++	uint8_t p_j7_syslog_lines;
+ #endif
+ };
+ 

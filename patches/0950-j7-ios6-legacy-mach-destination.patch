@@ -1,0 +1,136 @@
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index cf92b85..1fbeedd 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -260,25 +260,31 @@ j7_trace_iokit_result(mach_msg_id_t id, mach_msg_return_t result, bool received,
+ 	}
+ }
+ 
+-static bool
+-j7_mach_user_destination(task_t sender, mach_port_name_t name, pid_t *pid)
++/* Snapshot the live port before selecting the message allocation class.
++ * Native copyin resolves the right again and validates that class.
++ */
++static int
++j7_mach_destination_type(task_t sender, mach_port_name_t name, pid_t *pid)
+ {
+ 	ipc_entry_bits_t bits;
+ 	ipc_object_t object;
+ 	if (ipc_right_lookup_read(sender->itk_space, name, &bits, &object) != KERN_SUCCESS) {
+-		return false;
++		return -1;
+ 	}
+ 
+-	bool eligible = false;
++	int type = -1;
+ 	if (io_otype(object) == IOT_PORT) {
+-		task_t receiver = j7_ipc_receiver_locked(ip_object_to_port(object));
+-		if (receiver != TASK_NULL) {
+-			*pid = task_pid(receiver);
+-			eligible = *pid > 0 && !task_has_64Bit_addr(receiver);
++		ipc_port_t port = ip_object_to_port(object);
++		if (ip_active(port)) {
++			type = ip_is_kobject(port) ? (int)ip_kotype(port) : IKOT_NONE;
++			task_t receiver = j7_ipc_receiver_locked(port);
++			if (receiver != TASK_NULL) {
++				*pid = task_pid(receiver);
++			}
+ 		}
+ 	}
+ 	io_unlock(object);
+-	return eligible;
++	return type;
+ }
+ 
+ void j7_notify_mark_activation(void);
+@@ -362,15 +368,16 @@ j7_trace_ipc(const char *stage, const struct j7_ipc_trace *trace,
+ 
+ static void
+ j7_trace_mach_destination(const char *route, const mach_msg_user_header_t *header,
+-    mach_msg_size_t size, mach_msg_size_t descriptors, pid_t receiver)
++    mach_msg_size_t size, mach_msg_size_t descriptors, pid_t receiver, int type)
+ {
+ 	char comm[32] = {0};
+ 	if (receiver > 0) {
+ 		proc_name(receiver, comm, sizeof(comm));
+ 	}
+-	printf("ARMv7 %s Mach id=0x%x pid=%d bits=0x%x size=%u desc=%u dst_pid=%d dst_comm=%s\n",
++	printf("ARMv7 %s Mach id=0x%x pid=%d bits=0x%x size=%u desc=%u dst_pid=%d dst_comm=%s kotype=%d port=%#x\n",
+ 	    route, (unsigned int)header->msgh_id, task_pid(current_task()), header->msgh_bits,
+-	    size, descriptors, receiver, comm[0] != '\0' ? comm : "-");
++	    size, descriptors, receiver, comm[0] != '\0' ? comm : "-", type,
++	    header->msgh_remote_port);
+ }
+ 
+ static bool
+@@ -1185,6 +1192,24 @@ mach_msg_copyin_user_header(
+ 	if (legacy_armv7 && task_pid(task) == 1 && user_base.header.msgh_id == 0x200) {
+ 		j7_trace_getsocket_reply(msg_size, msg_addr);
+ 	}
++	if (legacy_armv7 && task_pid(task) == 1 && header->msgh_id == 0x204 &&
++	    header->msgh_bits == MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0)) {
++		const size_t offset = sizeof(*header) + sizeof(NDR_record_t);
++		struct {
++			kern_return_t ret;
++			uint32_t value_words[2];
++		} reply;
++		if ((msg_size == offset + sizeof(reply.ret) || msg_size == offset + sizeof(reply)) &&
++		    copyinmsg(msg_addr + offset, (char *)&reply, msg_size - offset) == 0) {
++			const bool has_value = reply.ret == KERN_SUCCESS && msg_size == offset + sizeof(reply);
++			int64_t value = 0;
++			if (has_value) {
++				memcpy(&value, reply.value_words, sizeof(value));
++			}
++			printf("J7 vproc reply id=0x204 port=%#x size=%u RetCode=%d has_value=%u outval=%lld\n",
++			    header->msgh_remote_port, msg_size, reply.ret, has_value ? 1u : 0u, (long long)value);
++		}
++	}
+ 	if (legacy_armv7 && user_base.header.msgh_id == 402 && msg_size == 168 && descriptors == 0) {
+ 		const char *comm = proc_name_address(current_proc());
+ 		const bool syslogd = strcmp(comm, "syslogd") == 0;
+@@ -1417,8 +1442,9 @@ mach_msg_copyin_user_header(
+ 	}
+ 	const mach_msg_id_t request_id = user_base.header.msgh_id;
+ 	pid_t receiver_pid = -1;
++	int destination_type = -1;
+ 	if (legacy_armv7) {
+-		const bool user_destination = j7_mach_user_destination(task,
++		destination_type = j7_mach_destination_type(task,
+ 		    user_base.header.msgh_remote_port, &receiver_pid);
+ 		*trace_receiver = receiver_pid;
+ 
+@@ -1433,11 +1459,20 @@ mach_msg_copyin_user_header(
+ 			init_destination = MACH64_SEND_MQ_CALL;
+ 		}
+ 
+-		/* Use the actual destination for user RPCs, including IDs shared with kernel MIG. */
+-		if (user_destination && init_destination != MACH64_SEND_MQ_CALL) {
+-			j7_trace_mach_destination("unlisted user", &user_base.header, msg_size,
+-			    descriptors, receiver_pid);
+-			init_destination = MACH64_SEND_MQ_CALL | MACH64_SEND_J7_ARMV7_USER;
++		if (destination_type >= 0) {
++			mach_msg_option64_t actual_destination =
++			    destination_type == IKOT_NONE || destination_type == IKOT_TIMER ?
++			    MACH64_SEND_MQ_CALL : MACH64_SEND_KOBJECT_CALL;
++			if (actual_destination != init_destination) {
++				j7_trace_mach_destination(actual_destination == MACH64_SEND_MQ_CALL ?
++				    "legacy mq" : "legacy kobject", header, msg_size,
++				    descriptors, receiver_pid, destination_type);
++				/* Keep the existing receiver recheck for newly routed user queues. */
++				if (destination_type == IKOT_NONE) {
++					actual_destination |= MACH64_SEND_J7_ARMV7_USER;
++				}
++			}
++			init_destination = actual_destination;
+ 		}
+ 	}
+ #endif
+@@ -1448,7 +1483,7 @@ mach_msg_copyin_user_header(
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 		if (legacy_armv7) {
+ 			j7_trace_mach_destination("unknown", &user_base.header, msg_size,
+-			    descriptors, receiver_pid);
++			    descriptors, receiver_pid, destination_type);
+ 			if (!known_id) {
+ 				return MACH_SEND_INVALID_OPTIONS;
+ 			}

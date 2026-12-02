@@ -37,7 +37,10 @@ jobs:
           cp patches/0900-j7xelte-armv7.patch \
             patches/0910-j7-ios6-movable-control-ports.patch \
             patches/0920-j7-ios6-fork-ping-exit-trace.patch \
-            patches/0930-j7-ios6-ram-root-overlay.patch dxb/patches/
+            patches/0930-j7-ios6-ram-root-overlay.patch \
+            patches/0940-j7-ios6-fatal-exit-trace.patch \
+            patches/0950-j7-ios6-legacy-mach-destination.patch \
+            patches/0960-j7-ios6-write-trace.patch dxb/patches/
 
           python3 - dxb/build.sh <<'PY'
           import sys
@@ -82,6 +85,9 @@ jobs:
       - name: Verify patch and collect kernel
         run: |
           set -eu
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0960-j7-ios6-write-trace.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0950-j7-ios6-legacy-mach-destination.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0940-j7-ios6-fatal-exit-trace.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0930-j7-ios6-ram-root-overlay.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0920-j7-ios6-fork-ping-exit-trace.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0910-j7-ios6-movable-control-ports.patch"
@@ -89,6 +95,9 @@ jobs:
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0910-j7-ios6-movable-control-ports.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0920-j7-ios6-fork-ping-exit-trace.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0930-j7-ios6-ram-root-overlay.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0940-j7-ios6-fatal-exit-trace.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0950-j7-ios6-legacy-mach-destination.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0960-j7-ios6-write-trace.patch"
           kernel=dxb/fakeroot/System/Library/Kernels/kernel.development.a5xelte
           test -s "$kernel"
           mkdir -p out
