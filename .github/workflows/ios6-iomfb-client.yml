@@ -1,0 +1,68 @@
+name: Verify iOS 6 ARMv7 display client
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  verify-mach-o:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Pin Zig and Apple ld64
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version | grep -Fx 'Build version 16F6'
+          ld=$(xcrun --find ld)
+          "$ld" -ld_classic -v 2>&1 | tee "$RUNNER_TEMP/ld64-version.txt"
+          grep -q 'PROJECT:ld64-' "$RUNNER_TEMP/ld64-version.txt"
+          printf '#!/bin/sh\nexec "%s" -ld_classic "$@"\n' "$ld" > "$RUNNER_TEMP/j7-ld64"
+          chmod +x "$RUNNER_TEMP/j7-ld64"
+          echo "ARMV7_LD64=$RUNNER_TEMP/j7-ld64" >> "$GITHUB_ENV"
+          echo "ARMV7_AS_CLANG=$(xcrun --find clang)" >> "$GITHUB_ENV"
+
+          archive=zig-aarch64-macos-0.14.1.tar.xz
+          curl --fail --silent --show-error --location \
+            "https://ziglang.org/download/0.14.1/$archive" -o "$RUNNER_TEMP/$archive"
+          (cd "$RUNNER_TEMP" && echo "39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa  $archive" | shasum -a 256 -c -)
+          tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-aarch64-macos-0.14.1" >> "$GITHUB_PATH"
+
+      - name: Link and verify iOS 6 Mach-O
+        run: |
+          set -euo pipefail
+          test "$(zig version)" = '0.14.1'
+          # Only the install name and the two exports are needed at link time.
+          # The test dylib never ships. iOS dyld resolves the real libSystem.
+          stub="$RUNNER_TEMP/ios6-link-stub"
+          mkdir -p "$stub/usr/lib" out
+          cat > "$stub/libSystem.s" <<'ASM'
+          .text
+          .arm
+          .globl _dlopen, _dlsym
+          _dlopen:
+          _dlsym:
+              mov r0, #0
+              bx lr
+          ASM
+          "$ARMV7_AS_CLANG" -target armv7-apple-ios6.1 -c "$stub/libSystem.s" -o "$stub/libSystem.o"
+          "$ARMV7_LD64" -dylib -arch armv7 -ios_version_min 6.1 \
+            -install_name /usr/lib/libSystem.B.dylib "$stub/libSystem.o" -o "$stub/usr/lib/libSystem.dylib"
+          bash tests/build-ios6-iomfb-client.sh tests/ios6-iomfb-client.c "$stub" out/j7-display-probe
+          (cd out && shasum -a 256 j7-display-probe > SHA256SUMS)
+          xcrun otool -hvL out/j7-display-probe
+          xcrun nm -um out/j7-display-probe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios6-armv7-display-client
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
