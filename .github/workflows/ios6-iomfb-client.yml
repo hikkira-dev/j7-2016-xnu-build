@@ -1,5 +1,12 @@
 name: Verify iOS 6 ARMv7 display client
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [j7-ios6-iomfb-client-ci]
+    paths:
+      - '.github/workflows/ios6-iomfb-client.yml'
+      - 'tests/build-ios6-iomfb-client.sh'
+      - 'tests/ios6-iomfb-client.c'
 
 permissions:
   contents: read
