@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index dd7844313ffa45e199bd0ecf104258b6d7d1dfda..c25cdd5dcfb5a1573fde54977b5fb820cc5a8adf 100644
+index dd7844313ffa45e199bd0ecf104258b6d7d1dfda..83502f58c5529613ac71fd0c0e0d8230bf1bad3c 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -96,6 +96,8 @@ static void sweet_fb_copy_init(void);
@@ -42,7 +42,7 @@ index dd7844313ffa45e199bd0ecf104258b6d7d1dfda..c25cdd5dcfb5a1573fde54977b5fb820
  	const uint32_t outputCapacity = args->scalarOutputCount;
  	const uint32_t structureCapacity = args->structureOutputSize;
  	const bool isOwner = current_task() == fTask;
-+	const bool legacy = isOwner && !task_has_64Bit_data(fTask) && !task_has_64Bit_addr(fTask);
++	const bool legacy = isOwner && !task_get_64bit_data(fTask) && !task_get_64bit_addr(fTask);
  
  	switch (selector) {
  	case kSweetFBGetLayerDefaultSurface: case kSweetFBSwapBegin:
