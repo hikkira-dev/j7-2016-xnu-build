@@ -44,7 +44,10 @@ jobs:
             patches/0970-j7-ios6-legacy-options-error.patch \
             patches/0980-j7-ios6-backboard-throw-trace.patch \
             patches/0990-j7-ios6-display-discovery.patch \
-            patches/1000-j7-ios6-legacy-trap-and-iokit.patch dxb/patches/
+            patches/1000-j7-ios6-legacy-trap-and-iokit.patch \
+            patches/1010-j7-ios6-backboardd-wait-detail.patch \
+            patches/1020-j7-ios6-stage3a-swap-background.patch \
+            patches/1030-j7-ios6-stage3a-rgb-and-paced-waits.patch dxb/patches/
 
           python3 - dxb/build.sh <<'PY'
           import sys
@@ -89,6 +92,9 @@ jobs:
       - name: Verify patch and collect kernel
         run: |
           set -eu
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1030-j7-ios6-stage3a-rgb-and-paced-waits.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1020-j7-ios6-stage3a-swap-background.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1010-j7-ios6-backboardd-wait-detail.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1000-j7-ios6-legacy-trap-and-iokit.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0990-j7-ios6-display-discovery.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0980-j7-ios6-backboard-throw-trace.patch"
@@ -110,6 +116,9 @@ jobs:
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0980-j7-ios6-backboard-throw-trace.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0990-j7-ios6-display-discovery.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1000-j7-ios6-legacy-trap-and-iokit.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1010-j7-ios6-backboardd-wait-detail.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1020-j7-ios6-stage3a-swap-background.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1030-j7-ios6-stage3a-rgb-and-paced-waits.patch"
           kernel=dxb/fakeroot/System/Library/Kernels/kernel.development.a5xelte
           test -s "$kernel"
           mkdir -p out

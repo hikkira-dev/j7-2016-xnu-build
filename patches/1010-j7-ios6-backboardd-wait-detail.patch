@@ -1,0 +1,157 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 472d9962a6ddcd4d53147337e6febdec41dace78..509ad346c0f5272368c2134cd04028e9f9b0eca9 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1080,10 +1080,10 @@ bsd_init(void)
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ static thread_call_t j7_proc_snapshot_call;
+-extern void j7_task_snapshot_waits(task_t task, pid_t pid);
++extern void j7_task_snapshot_waits(task_t task, pid_t pid, unsigned int detail_time);
+ 
+ static int
+-j7_proc_snapshot_row(proc_t p, __unused void *arg)
++j7_proc_snapshot_row(proc_t p, void *arg)
+ {
+ 	const pid_t pid = proc_getpid(p);
+ 	if (pid == 0 || proc_is64bit_data(p)) {
+@@ -1102,7 +1102,10 @@ j7_proc_snapshot_row(proc_t p, __unused void *arg)
+ 	printf("J7 proc: %s[%d] threads=%d state=%d age=%llus\n", comm, pid,
+ 	    get_task_numacts(proc_task(p)), state,
+ 	    (unsigned long long)(lifetime_ns / NSEC_PER_SEC));
+-	j7_task_snapshot_waits(proc_task(p), pid);
++	const unsigned int sample = *(const unsigned int *)arg;
++	const unsigned int detail_time = strcmp(comm, "backboardd") == 0 &&
++	    (sample == 6 || sample == 12) ? sample * 10 : 0;
++	j7_task_snapshot_waits(proc_task(p), pid, detail_time);
+ 	return PROC_RETURNED;
+ }
+ 
+@@ -1119,7 +1122,7 @@ j7_proc_snapshot(__unused thread_call_param_t arg0, __unused thread_call_param_t
+ {
+ 	static unsigned int samples;
+ 	printf("J7 proc snapshot %u/20\n", ++samples);
+-	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, j7_proc_snapshot_row, NULL, NULL, NULL);
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, j7_proc_snapshot_row, &samples, NULL, NULL);
+ 	if (samples < 20) {
+ 		j7_proc_snapshot_schedule();
+ 	} else {
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index e0f4856ad1cb39c26917dbd9bc1e215b9f8bb366..16d91e7b51e914a65bb958df94fb0a3c837f327d 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -105,6 +105,9 @@
+ #include <ipc/ipc_entry.h>
+ #include <ipc/ipc_hash.h>
+ #include <ipc/ipc_init.h>
++#include <ipc/ipc_pset.h>
++#include <ipc/ipc_right.h>
++#include <ipc/ipc_service_port.h>
+ 
+ #include <kern/kern_types.h>
+ #include <kern/mach_param.h>
+@@ -7210,10 +7213,68 @@ current_task(void)
+ extern int get_audit_token_pid(audit_token_t *audit_token);
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+-void j7_task_snapshot_waits(task_t task, pid_t pid);
++void j7_task_snapshot_waits(task_t task, pid_t pid, unsigned int detail_time);
++
++static void
++j7_snapshot_receive_right(ipc_space_t space, pid_t pid, uint64_t tid,
++    mach_port_name_t name, bool member)
++{
++	mach_port_name_t members[16];
++	const unsigned int capacity = sizeof(members) / sizeof(members[0]);
++	__block unsigned int count = 0;
++	ipc_object_t object;
++	ipc_entry_bits_t bits;
++	const char *kind = "unresolved";
++	char service[128] = "-";
++	mach_port_name_t receiver = MACH_PORT_NULL;
++	pid_t owner = 0;
++	unsigned int kotype = 0;
++	const kern_return_t kr = ipc_right_lookup_read(space, name, &bits, &object);
++	if (kr == KERN_SUCCESS) {
++		if (bits & MACH_PORT_TYPE_RECEIVE) {
++			ipc_port_t port = ip_object_to_port(object);
++			kind = "receive";
++			kotype = ip_kotype(port);
++			if (ip_in_space(port, space)) {
++				receiver = ip_get_receiver_name(port);
++				owner = pid;
++			}
++#if CONFIG_SERVICE_PORT_INFO
++			if (port->ip_service_port && port->ip_splabel != NULL) {
++				ipc_service_port_label_t label = port->ip_splabel;
++				if (label->ispl_service_name != NULL) {
++					strlcpy(service, label->ispl_service_name, sizeof(service));
++				}
++			}
++#endif
++		} else if (bits & MACH_PORT_TYPE_PORT_SET) {
++			kind = "port-set";
++			owner = pid; /* owner of the set */
++			if (!member) {
++				ipc_pset_t set = ips_object_to_pset(object);
++				mach_port_name_t *names = members;
++				waitq_set_foreach_member_locked(&set->ips_wqset, ^(struct waitq *wq) {
++					if (count < capacity) {
++						names[count] = ip_get_receiver_name(ip_from_waitq(wq));
++					}
++					count++;
++				});
++			}
++		} else {
++			kind = "other-right";
++		}
++		io_unlock(object);
++	}
++	printf("J7 BB %s pid=%d tid=%llu name=%#x object=%s owner=%d recv=%#x kotype=%u service=%s members=%u kr=%#x\n",
++	    member ? "member" : "wait", pid, (unsigned long long)tid, name, kind,
++	    owner, receiver, kotype, service, count, kr);
++	for (unsigned int i = 0; i < count && i < capacity; i++) {
++		j7_snapshot_receive_right(space, pid, tid, members[i], true);
++	}
++}
+ 
+ void
+-j7_task_snapshot_waits(task_t task, pid_t pid)
++j7_task_snapshot_waits(task_t task, pid_t pid, unsigned int detail_time)
+ {
+ 	struct j7_wait_sample {
+ 		uint64_t tid;
+@@ -7244,7 +7305,7 @@ j7_task_snapshot_waits(task_t task, pid_t pid)
+ 		spl_t s = splsched();
+ 		thread_lock(thread);
+ 		const uint32_t state = thread->state;
+-		if (!(state & TH_RUN)) {
++		if (detail_time || !(state & TH_RUN)) {
+ 			struct j7_wait_sample *sample = &samples[count++];
+ 			sample->tid = thread->thread_id;
+ 			sample->state = state;
+@@ -7259,6 +7320,9 @@ j7_task_snapshot_waits(task_t task, pid_t pid)
+ 		splx(s);
+ 	}
+ 	task_unlock(task);
++	if (detail_time) {
++		printf("J7 BB snapshot t~%us pid=%d threads=%zu\n", detail_time, pid, count);
++	}
+ 	for (size_t i = 0; i < count; i++) {
+ 		const struct j7_wait_sample *sample = &samples[i];
+ 		const int32_t svc = (int32_t)sample->svc;
+@@ -7266,6 +7330,14 @@ j7_task_snapshot_waits(task_t task, pid_t pid)
+ 		    pid, (unsigned long long)sample->tid, sample->state,
+ 		    svc < 0 ? "mach" : "bsd", svc, sample->hint,
+ 		    (unsigned long long)sample->event, sample->port);
++		if (detail_time) {
++			if (MACH_PORT_VALID(sample->port)) {
++				j7_snapshot_receive_right(task->itk_space, pid, sample->tid, sample->port, false);
++			} else {
++				printf("J7 BB wait pid=%d tid=%llu object=none\n",
++				    pid, (unsigned long long)sample->tid);
++			}
++		}
+ 	}
+ 	kfree_data(samples, bytes);
+ }

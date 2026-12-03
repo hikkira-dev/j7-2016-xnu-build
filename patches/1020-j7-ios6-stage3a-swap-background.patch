@@ -1,0 +1,209 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index dd7844313ffa45e199bd0ecf104258b6d7d1dfda..c25cdd5dcfb5a1573fde54977b5fb820cc5a8adf 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -96,6 +96,8 @@ static void sweet_fb_copy_init(void);
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ static void sweet_fb_scale_init(void);
++extern "C" uint32_t j7_fbcon_present(uint64_t phys, uint32_t width,
++    uint32_t height, uint32_t stride, uint32_t color);
+ #endif
+ 
+ enum {
+@@ -218,6 +220,8 @@ public:
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	void flip(void);
+ 	bool fJ7Display;
++	bool fJ7Painted;
++	uint32_t fJ7Background;
+ 	bool startJ7Display(void);
+ 	static void j7VsyncFired(OSObject *owner, IOTimerEventSource *sender);
+ #endif
+@@ -522,6 +526,8 @@ AppleCLCD::startJ7Display(void)
+ 	fPhys = reg[0];
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
++	fJ7Painted = false;
++	fJ7Background = 0xff000000u;
+ 	fVsyncCount = 0;
+ 	fSwapID = 0;
+ 	fLock = IOLockAlloc();
+@@ -540,7 +546,7 @@ AppleCLCD::startJ7Display(void)
+ 		return false;
+ 	}
+ 
+-	/* Leave the panel mapping and all writes to the framebuffer console. */
++	/* Stage 3a presents through the framebuffer console's existing mapping. */
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	IOLog("J7 IOMFB AppleCLCD %ux%u stride=%u pa=0x%llx len=0x%llx console=on\n",
+@@ -2408,6 +2414,7 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 	const uint32_t outputCapacity = args->scalarOutputCount;
+ 	const uint32_t structureCapacity = args->structureOutputSize;
+ 	const bool isOwner = current_task() == fTask;
++	const bool legacy = isOwner && !task_has_64Bit_data(fTask) && !task_has_64Bit_addr(fTask);
+ 
+ 	switch (selector) {
+ 	case kSweetFBGetLayerDefaultSurface: case kSweetFBSwapBegin:
+@@ -2426,6 +2433,12 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 	case kSweetFBRequestPowerChange: case 0x16: // SetDisplayDevice
+ 		input = 1;
+ 		break;
++	case 0x13: // SetWhiteOnBlackMode
++		input = 1;
++		if (!legacy) {
++			result = kIOReturnUnsupported;
++		}
++		break;
+ 	case 0x09: case 0x0f: case 0x15: case 0x20: // VSync, debug flags, hotplug, CRC
+ 		input = 2;
+ 		break;
+@@ -2458,8 +2471,32 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 		case kSweetFBSwapEnd: {
+ 			uint32_t record[swapSize / sizeof(uint32_t)];
+ 			memcpy(record, args->structureInput, sizeof(record));
+-			IOLog("J7 IOMFB swap id=%u surfaces=%u,%u,%u layers=0x%x flags=0x%x\n",
+-			    record[0], record[1], record[2], record[3], record[0xb8 / 4], record[0xbc / 4]);
++			// 10B329 passes the record from client +0x10. The color setter
++			// writes client +0xd0 and sets bit 31 in both layer masks.
++			const uint32_t layerMask = record[0xb8 / 4];
++			const uint32_t layerAuxMask = record[0xbc / 4];
++			const uint32_t packedColor = record[0xc0 / 4];
++			const bool setColor = ((layerMask & layerAuxMask) & 0x80000000u) != 0;
++			IOLog("J7 IOMFB swap id=%u surfaceIDs=%u,%u,%u layerMask=0x%x auxMask=0x%x modes=%u,%u,%u bgSet=%d bg=0x%08x\n",
++			    record[0], record[1], record[2], record[3], layerMask & 7, layerAuxMask & 7,
++			    record[0xc8 / 4], record[0xcc / 4], record[0xd0 / 4], setColor, packedColor);
++			if (legacy) {
++				uint32_t rows = 0;
++				IOLockLock(fFB->fLock);
++				const uint32_t color = setColor ? (packedColor | 0xff000000u) : fFB->fJ7Background;
++				const bool redraw = !fFB->fJ7Painted || color != fFB->fJ7Background;
++				if (redraw) {
++					rows = j7_fbcon_present(fFB->fPhys, fFB->fWidth, fFB->fHeight,
++					    fFB->fRowBytes, color);
++					if (rows != 0) {
++						fFB->fJ7Background = color;
++						fFB->fJ7Painted = true;
++					}
++				}
++				IOLockUnlock(fFB->fLock);
++				IOLog("J7 IOMFB swap id=%u color=0x%08x scanout=%s rows=%u\n",
++				    record[0], color, rows ? "painted" : (redraw ? "unavailable" : "unchanged"), rows);
++			}
+ 			break;
+ 		}
+ 		case kSweetFBGetID: case kSweetFBIsMainDisplay:
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index ed7dccd7e5ddbfe9d4f2edd9fe4279398e9d48a4..8eeeef4115c9db3805d38bc471b1c825397186cf 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -714,18 +714,73 @@ register_serial_functions(struct pe_serial_functions *fns)
+ extern unsigned char iso_font[256 * 16];
+ 
+ #define FBCON_SCALE     2
++#define FBCON_ROW_PIXELS (16 * FBCON_SCALE)
+ #define FBCON_FG        0xffffffffu
+ #define FBCON_BG        0xff000000u
+ 
+ static volatile uint32_t *fbcon_base;
+ static uint32_t fbcon_width, fbcon_height, fbcon_stride;
+ static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
++static uint32_t fbcon_first_y;
++
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++static uint64_t j7_fbcon_phys;
++
++uint32_t j7_fbcon_present(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t);
++
++uint32_t
++j7_fbcon_present(uint64_t phys, uint32_t width, uint32_t height,
++    uint32_t stride, uint32_t color)
++{
++	const uint32_t limit = fbcon_first_y;
++	const uint32_t border = 8;
++	if (fbcon_base == NULL || phys != j7_fbcon_phys || width != fbcon_width ||
++	    height != fbcon_height || stride != fbcon_stride ||
++	    width <= 2 * border || limit <= 2 * border || limit >= height) {
++		return 0;
++	}
++
++	/* Use the console's existing write-combining XRGB8888 mapping. */
++	for (uint32_t y = 0; y < limit; y++) {
++		volatile uint32_t *line = fbcon_base + (size_t)y * (stride / 4);
++		for (uint32_t x = 0; x < width; x++) {
++			line[x] = y < border || y >= limit - border ||
++			    x < border || x >= width - border ? 0xffff00ffu : color;
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return limit;
++}
++
++static void
++j7_fbcon_reserve_log_rows(uint64_t phys, uint64_t length)
++{
++	DTEntry display;
++	const void *marker;
++	unsigned int size;
++	int ios_init = 0, armv7 = 0;
++	const uint32_t rows = fbcon_height / FBCON_ROW_PIXELS;
++	if (!PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) || ios_init != 1 ||
++	    !PE_parse_boot_argn("j7arm32", &armv7, sizeof(armv7)) || armv7 != 1 ||
++	    SecureDTLookupEntry(NULL, "/arm-io/disp0", &display) != kSuccess ||
++	    SecureDTGetProperty(display, "j7-ios6-display", &marker, &size) != kSuccess ||
++	    size != sizeof(uint32_t) || rows < 6 || (fbcon_stride & 3) != 0 ||
++	    fbcon_width <= 16 || (uint64_t)fbcon_width * 4 > fbcon_stride ||
++	    (uint64_t)fbcon_stride * fbcon_height > length) {
++		return;
++	}
++
++	j7_fbcon_phys = phys;
++	fbcon_first_y = (rows - (rows + 2) / 3) * FBCON_ROW_PIXELS;
++}
++#endif
+ 
+ static void
+ fbcon_clear_row(uint32_t row)
+ {
+-	for (uint32_t y = row * 16 * FBCON_SCALE; y < (row + 1) * 16 * FBCON_SCALE; y++) {
+-		volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
++	const uint32_t first = fbcon_first_y + row * FBCON_ROW_PIXELS;
++	for (uint32_t y = first; y < first + FBCON_ROW_PIXELS; y++) {
++		volatile uint32_t *line = fbcon_base + (size_t)y * (fbcon_stride / 4);
+ 		for (uint32_t x = 0; x < fbcon_width; x++) {
+ 			line[x] = FBCON_BG;
+ 		}
+@@ -745,7 +800,7 @@ static void
+ fbcon_init(void)
+ {
+ 	fbcon_cols = fbcon_width / (8 * FBCON_SCALE);
+-	fbcon_rows = fbcon_height / (16 * FBCON_SCALE);
++	fbcon_rows = (fbcon_height - fbcon_first_y) / FBCON_ROW_PIXELS;
+ 	fbcon_col = fbcon_row = 0;
+ 	for (uint32_t r = 0; r < fbcon_rows; r++) {
+ 		fbcon_clear_row(r);
+@@ -773,10 +828,11 @@ fbcon_transmit_data(uint8_t c)
+ 		fbcon_newline();
+ 	}
+ 	const unsigned char *glyph = iso_font + c * 16;
+-	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
++	const uint32_t x0 = fbcon_col * 8 * FBCON_SCALE;
++	const uint32_t y0 = fbcon_first_y + fbcon_row * FBCON_ROW_PIXELS;
+ 	for (uint32_t gy = 0; gy < 16; gy++) {
+ 		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
+-			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
++			volatile uint32_t *line = fbcon_base + (size_t)(y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
+ 			for (uint32_t gx = 0; gx < 8; gx++) {
+ 				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
+ 				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
+@@ -842,6 +898,9 @@ fbcon_probe(void)
+ 	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
+ 	sweet_early_mark(18, "fbcon mapping returned");
+ 	if (fbcon_base != NULL) {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++		j7_fbcon_reserve_log_rows(reg[0], reg[1]);
++#endif
+ 		register_serial_functions(&sweet_fbcon_serial_functions);
+ 	}
+ }

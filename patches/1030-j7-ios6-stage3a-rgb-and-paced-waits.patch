@@ -1,0 +1,60 @@
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 16d91e7b51e914a65bb958df94fb0a3c837f327d..836952733dcf21c113159b1d88fa3829ef0e7aff 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7268,6 +7268,7 @@ j7_snapshot_receive_right(ipc_space_t space, pid_t pid, uint64_t tid,
+ 	printf("J7 BB %s pid=%d tid=%llu name=%#x object=%s owner=%d recv=%#x kotype=%u service=%s members=%u kr=%#x\n",
+ 	    member ? "member" : "wait", pid, (unsigned long long)tid, name, kind,
+ 	    owner, receiver, kotype, service, count, kr);
++	delay_for_interval(45, NSEC_PER_MSEC);
+ 	for (unsigned int i = 0; i < count && i < capacity; i++) {
+ 		j7_snapshot_receive_right(space, pid, tid, members[i], true);
+ 	}
+@@ -7322,6 +7323,7 @@ j7_task_snapshot_waits(task_t task, pid_t pid, unsigned int detail_time)
+ 	task_unlock(task);
+ 	if (detail_time) {
+ 		printf("J7 BB snapshot t~%us pid=%d threads=%zu\n", detail_time, pid, count);
++		delay_for_interval(45, NSEC_PER_MSEC);
+ 	}
+ 	for (size_t i = 0; i < count; i++) {
+ 		const struct j7_wait_sample *sample = &samples[i];
+@@ -7331,12 +7333,14 @@ j7_task_snapshot_waits(task_t task, pid_t pid, unsigned int detail_time)
+ 		    svc < 0 ? "mach" : "bsd", svc, sample->hint,
+ 		    (unsigned long long)sample->event, sample->port);
+ 		if (detail_time) {
++			delay_for_interval(45, NSEC_PER_MSEC);
+ 			if (MACH_PORT_VALID(sample->port)) {
+ 				j7_snapshot_receive_right(task->itk_space, pid, sample->tid, sample->port, false);
+ 			} else {
+ 				printf("J7 BB wait pid=%d tid=%llu object=none\n",
+ 				    pid, (unsigned long long)sample->tid);
+ 			}
++			delay_for_interval(160, NSEC_PER_MSEC);
+ 		}
+ 	}
+ 	kfree_data(samples, bytes);
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 8eeeef4115c9db3805d38bc471b1c825397186cf..442feae3d73e599717d505758ad057ed5a78e44f 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -748,6 +748,20 @@ j7_fbcon_present(uint64_t phys, uint32_t width, uint32_t height,
+ 			    x < border || x >= width - border ? 0xffff00ffu : color;
+ 		}
+ 	}
++	/* Inset the channel markers so the border remains visible. */
++	const uint32_t inset = 16, square = 64;
++	if (width >= 2 * (inset + square) && limit >= 2 * (inset + square)) {
++		for (uint32_t y = 0; y < square; y++) {
++			volatile uint32_t *top = fbcon_base + (size_t)(inset + y) * (stride / 4);
++			volatile uint32_t *bottom = fbcon_base +
++			    (size_t)(limit - inset - square + y) * (stride / 4);
++			for (uint32_t x = 0; x < square; x++) {
++				top[inset + x] = 0x00ff0000u;
++				top[width - inset - square + x] = 0x0000ff00u;
++				bottom[inset + x] = 0x000000ffu;
++			}
++		}
++	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	return limit;
+ }
