@@ -28,8 +28,9 @@ jobs:
           test "$(uname -m)" = arm64
           xcodebuild -version | grep -Fx 'Build version 16F6'
           ld=$(xcrun --find ld)
-          "$ld" -ld_classic -v 2>&1 | tee "$RUNNER_TEMP/ld64-version.txt"
-          grep -q 'PROJECT:ld64-' "$RUNNER_TEMP/ld64-version.txt"
+          "$ld" -ld_classic -v > "$RUNNER_TEMP/ld64-version.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/ld64-version.txt"
+          grep -Fq 'PROJECT:ld64-955.13' "$RUNNER_TEMP/ld64-version.txt"
           printf '#!/bin/sh\nexec "%s" -ld_classic "$@"\n' "$ld" > "$RUNNER_TEMP/j7-ld64"
           chmod +x "$RUNNER_TEMP/j7-ld64"
           echo "ARMV7_LD64=$RUNNER_TEMP/j7-ld64" >> "$GITHUB_ENV"
