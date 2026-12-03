@@ -51,18 +51,18 @@ jobs:
           # The test dylib never ships. iOS dyld resolves the real libSystem.
           stub="$RUNNER_TEMP/ios6-link-stub"
           mkdir -p "$stub/usr/lib" out
-          cat > "$stub/libSystem.s" <<'ASM'
-          .text
-          .arm
-          .globl _dlopen, _dlsym
-          _dlopen:
-          _dlsym:
-              mov r0, #0
-              bx lr
-          ASM
-          "$ARMV7_AS_CLANG" -target armv7-apple-ios6.1 -c "$stub/libSystem.s" -o "$stub/libSystem.o"
-          "$ARMV7_LD64" -dylib -arch armv7 -ios_version_min 6.1 \
-            -install_name /usr/lib/libSystem.B.dylib "$stub/libSystem.o" -o "$stub/usr/lib/libSystem.dylib"
+          cat > "$stub/usr/lib/libSystem.tbd" <<'TBD'
+          --- !tapi-tbd-v2
+          archs: [ armv7 ]
+          platform: ios
+          install-name: /usr/lib/libSystem.B.dylib
+          current-version: 1.0
+          compatibility-version: 1.0
+          exports:
+            - archs: [ armv7 ]
+              symbols: [ _dlopen, _dlsym ]
+          ...
+          TBD
           bash tests/build-ios6-iomfb-client.sh tests/ios6-iomfb-client.c "$stub" out/j7-display-probe
           (cd out && shasum -a 256 j7-display-probe > SHA256SUMS)
           xcrun otool -hvL out/j7-display-probe
