@@ -42,7 +42,8 @@ jobs:
             patches/0950-j7-ios6-legacy-mach-destination.patch \
             patches/0960-j7-ios6-write-trace.patch \
             patches/0970-j7-ios6-legacy-options-error.patch \
-            patches/0980-j7-ios6-backboard-throw-trace.patch dxb/patches/
+            patches/0980-j7-ios6-backboard-throw-trace.patch \
+            patches/0990-j7-ios6-display-discovery.patch dxb/patches/
 
           python3 - dxb/build.sh <<'PY'
           import sys
@@ -87,6 +88,7 @@ jobs:
       - name: Verify patch and collect kernel
         run: |
           set -eu
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0990-j7-ios6-display-discovery.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0980-j7-ios6-backboard-throw-trace.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0970-j7-ios6-legacy-options-error.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0960-j7-ios6-write-trace.patch"
@@ -104,6 +106,7 @@ jobs:
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0960-j7-ios6-write-trace.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0970-j7-ios6-legacy-options-error.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0980-j7-ios6-backboard-throw-trace.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0990-j7-ios6-display-discovery.patch"
           kernel=dxb/fakeroot/System/Library/Kernels/kernel.development.a5xelte
           test -s "$kernel"
           mkdir -p out

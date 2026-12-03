@@ -1,0 +1,576 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 163fce1877fa18d26aad237d5dc776c39af79c84..5220dcd0600cec5ad6af078dd32749c910b62732 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -28,6 +28,7 @@
+ 
+ #include <libkern/c++/OSKext.h>
+ #include <libkern/c++/OSSharedPtr.h>
++#include <libkern/c++/OSCollectionIterator.h>
+ #include <IOKit/IOKitServer.h>
+ #include <IOKit/IOKitKeysPrivate.h>
+ #include <IOKit/IOUserClient.h>
+@@ -49,6 +50,10 @@
+ #include <sys/kauth.h>
+ #include <sys/codesign.h>
+ #include <sys/code_signing.h>
++#if defined(__arm64__)
++#include <pexpert/pexpert.h>
++#include <pexpert/arm64/board_config.h>
++#endif
+ 
+ #include <mach/sdt.h>
+ #include <os/hash.h>
+@@ -2461,6 +2466,19 @@ is_io_object_get_retain_count(
+ 	return kIOReturnSuccess;
+ }
+ 
++/* The old inline matching routines are used by the J7 iOS 6 IOKit library. */
++static bool
++j7_iokit_legacy_task(void)
++{
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	int enabled = 0;
++	return !vm_map_is_64bit(get_task_map(current_task())) &&
++	       PE_parse_boot_argn("j7iosinit", &enabled, sizeof(enabled)) && enabled == 1;
++#else
++	return false;
++#endif
++}
++
+ /* Routine io_iterator_next */
+ kern_return_t
+ is_io_iterator_next(
+@@ -2485,6 +2503,9 @@ is_io_iterator_next(
+ 
+ 	if (obj) {
+ 		*object = obj;
++		if (j7_iokit_legacy_task()) {
++			IOLog("J7 IOKit iterator found %s\n", obj->getMetaClass()->getClassName());
++		}
+ 		ret = kIOReturnSuccess;
+ 	} else {
+ 		ret = kIOReturnNoDevice;
+@@ -2703,14 +2724,52 @@ internal_io_service_get_matching_services(
+ 	return kr;
+ }
+ 
++static kern_return_t
++j7_iokit_inline_matching_check(mach_port_t master, uint32_t offset,
++    const char *matching, mach_msg_type_number_t count)
++{
++	if (master != main_device_port) {
++		return kIOReturnNotPrivileged;
++	}
++	/* MIG bounds count by the inline request. XML parsing requires a C string. */
++	if (offset != 0 || count == 0 || count > sizeof(io_string_t) ||
++	    matching[count - 1] != '\0') {
++		return kIOReturnBadArgument;
++	}
++	return kIOReturnSuccess;
++}
++
+ /* Routine io_service_get_matching_services */
+ kern_return_t
+ is_io_service_get_matching_services(
+ 	mach_port_t main_port,
++	uint32_t matching_offset,
+ 	io_string_t matching,
++	mach_msg_type_number_t matching_count,
+ 	io_iterator_t *existing )
+ {
+-	return kIOReturnUnsupported;
++	if (!j7_iokit_legacy_task()) {
++		return kIOReturnUnsupported;
++	}
++	kern_return_t result = j7_iokit_inline_matching_check(main_port, matching_offset,
++	    matching, matching_count);
++	if (result != kIOReturnSuccess) {
++		return result;
++	}
++	result = internal_io_service_get_matching_services(main_port, matching,
++	    matching_count, existing);
++	if (result == kIOReturnSuccess && *existing == NULL) {
++		OSSet *empty = OSSet::withCapacity(1);
++		if (empty != NULL) {
++			*existing = IOUserIterator::withIterator(OSCollectionIterator::withCollection(empty));
++			empty->release();
++		}
++		if (*existing == NULL) {
++			result = kIOReturnNoMemory;
++		}
++	}
++	IOLog("J7 IOKit matching plural -> 0x%x\n", result);
++	return result;
+ }
+ 
+ /* Routine io_service_get_matching_services_ool */
+@@ -2797,10 +2856,25 @@ internal_io_service_get_matching_service(
+ kern_return_t
+ is_io_service_get_matching_service(
+ 	mach_port_t main_port,
++	uint32_t matching_offset,
+ 	io_string_t matching,
++	mach_msg_type_number_t matching_count,
+ 	io_service_t *service )
+ {
+-	return kIOReturnUnsupported;
++	if (!j7_iokit_legacy_task()) {
++		return kIOReturnUnsupported;
++	}
++	kern_return_t result = j7_iokit_inline_matching_check(main_port, matching_offset,
++	    matching, matching_count);
++	if (result != kIOReturnSuccess) {
++		return result;
++	}
++	result = internal_io_service_get_matching_service(main_port, matching,
++	    matching_count, service);
++	IOLog("J7 IOKit matching singular %s -> 0x%x\n",
++	    result == kIOReturnSuccess ? (*service)->getMetaClass()->getClassName() : "-",
++	    result);
++	return result;
+ }
+ 
+ /* Routine io_service_get_matching_services_ool */
+@@ -4332,9 +4406,8 @@ is_io_service_set_authorization_id(
+ #endif /* defined(XNU_TARGET_OS_OSX) */
+ }
+ 
+-/* Routine io_service_open_ndr */
+-kern_return_t
+-is_io_service_open_extended(
++static kern_return_t
++internal_io_service_open_extended(
+ 	io_object_t _service,
+ 	task_t owningTask,
+ 	uint32_t connect_type,
+@@ -4577,6 +4650,22 @@ is_io_service_open_extended(
+ 	return err;
+ }
+ 
++/* Routine io_service_open_ndr */
++kern_return_t
++is_io_service_open_extended(io_object_t service, task_t owningTask, uint32_t type,
++    NDR_record_t ndr, io_buf_ptr_t properties, mach_msg_type_number_t propertiesCnt,
++    kern_return_t *result, io_object_t *connection)
++{
++	kern_return_t transport = internal_io_service_open_extended(service, owningTask, type,
++	    ndr, properties, propertiesCnt, result, connection);
++	if (j7_iokit_legacy_task()) {
++		IOLog("J7 IOKit open %s type=%u transport=0x%x result=0x%x\n",
++		    service != NULL ? service->getMetaClass()->getClassName() : "-",
++		    type, transport, transport == KERN_SUCCESS ? *result : transport);
++	}
++	return transport;
++}
++
+ /* Routine io_service_close */
+ kern_return_t
+ is_io_service_close(
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 5fc02dac9ef77f4001b86f2a58206586db3a78eb..dd7844313ffa45e199bd0ecf104258b6d7d1dfda 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -86,6 +86,9 @@ extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */
+ #include <sys/vnode.h>
+ #include <sys/kauth.h>
+ #include <sys/vfs_context.h>
++#include <kern/task.h>
++#include <vm/vm_map.h>
++#include <pexpert/device_tree.h>
+ #endif
+ 
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+@@ -214,6 +217,9 @@ public:
+ 	    int32_t w, int32_t h);
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	void flip(void);
++	bool fJ7Display;
++	bool startJ7Display(void);
++	static void j7VsyncFired(OSObject *owner, IOTimerEventSource *sender);
+ #endif
+ };
+ 
+@@ -238,6 +244,12 @@ public:
+ 	    IOExternalMethodDispatch *dispatch, OSObject *target,
+ 	    void *reference) APPLE_KEXT_OVERRIDE;
+ 	void notify(uint32_t type, const uint64_t *values, uint32_t count);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	mach_port_t fJ7Ports[3];
++	IOReturn j7DisplayMethod(uint32_t selector, IOExternalMethodArguments *args);
++	IOReturn registerJ7NotificationPort(mach_port_t port, UInt32 type,
++	    io_user_reference_t refCon);
++#endif
+ };
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+@@ -478,6 +490,86 @@ j7_decon_scanout(volatile uint32_t *d, uint32_t pa)
+ }
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++static bool
++j7DisplayReadProperty(DTEntry entry, const char *key, void *value, unsigned int size)
++{
++	const void *bytes;
++	unsigned int length;
++	if (SecureDTGetProperty(entry, key, &bytes, &length) != kSuccess || length != size) {
++		return false;
++	}
++	memcpy(value, bytes, size);
++	return true;
++}
++
++bool
++AppleCLCD::startJ7Display(void)
++{
++	DTEntry entry;
++	uint64_t reg[2];
++	if (SecureDTLookupEntry(NULL, "/a5xelte-fbcon", &entry) != kSuccess ||
++	    !j7DisplayReadProperty(entry, "reg", reg, sizeof(reg)) ||
++	    !j7DisplayReadProperty(entry, "width", &fWidth, sizeof(fWidth)) ||
++	    !j7DisplayReadProperty(entry, "height", &fHeight, sizeof(fHeight)) ||
++	    !j7DisplayReadProperty(entry, "stride", &fRowBytes, sizeof(fRowBytes)) ||
++	    reg[0] == 0 || fWidth == 0 || fHeight == 0 ||
++	    fRowBytes < (uint64_t)fWidth * 4 || (fRowBytes & 3) != 0 ||
++	    (uint64_t)fRowBytes * fHeight > reg[1] || reg[1] > UINT64_MAX - reg[0]) {
++		IOLog("J7 IOMFB invalid a5xelte-fbcon geometry\n");
++		return false;
++	}
++	fPhys = reg[0];
++	fLogicalW = fWidth;
++	fLogicalH = fHeight;
++	fVsyncCount = 0;
++	fSwapID = 0;
++	fLock = IOLockAlloc();
++	fClients = OSArray::withCapacity(2);
++	fWorkLoop = IOWorkLoop::workLoop();
++	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::j7VsyncFired);
++	if (fLock == NULL || fClients == NULL || fWorkLoop == NULL || fVsync == NULL ||
++	    fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
++		OSSafeReleaseNULL(fVsync);
++		OSSafeReleaseNULL(fWorkLoop);
++		OSSafeReleaseNULL(fClients);
++		if (fLock != NULL) {
++			IOLockFree(fLock);
++			fLock = NULL;
++		}
++		return false;
++	}
++
++	/* Leave the panel mapping and all writes to the framebuffer console. */
++	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
++	setProperty("external", false);
++	IOLog("J7 IOMFB AppleCLCD %ux%u stride=%u pa=0x%llx len=0x%llx console=on\n",
++	    fWidth, fHeight, fRowBytes, fPhys, reg[1]);
++	registerService();
++	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++	return true;
++}
++
++void
++AppleCLCD::j7VsyncFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	AppleCLCD *fb = static_cast<AppleCLCD *>(owner);
++	uint64_t count = ++fb->fVsyncCount;
++	uint64_t now = mach_absolute_time();
++	uint64_t values[] = {
++		(uint32_t)count, (uint32_t)(count >> 32),
++		(uint32_t)now, (uint32_t)(now >> 32), 0, 0,
++	};
++	IOLockLock(fb->fLock);
++	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
++		auto *client = static_cast<IOMobileFramebufferUserClient *>(fb->fClients->getObject(i));
++		client->notify(0, values, sizeof(values) / sizeof(values[0]));
++	}
++	IOLockUnlock(fb->fLock);
++	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++}
++#endif
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -486,6 +578,15 @@ AppleCLCD::start(IOService *provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	fJ7Display = provider->getProperty("j7-ios6-display") != NULL;
++	if (fJ7Display) {
++		int iosInit = 0, armv7 = 0;
++		return PE_parse_boot_argn("j7iosinit", &iosInit, sizeof(iosInit)) && iosInit == 1 &&
++		       PE_parse_boot_argn("j7arm32", &armv7, sizeof(armv7)) && armv7 == 1 &&
++		       startJ7Display();
++	}
++#endif
+ 	PE_current_console(&video);
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	/* The loader's DECON handoff scans out this physical XRGB8888 buffer.
+@@ -2161,6 +2262,19 @@ bool
+ IOMobileFramebufferUserClient::start(IOService *provider)
+ {
+ 	fFB = OSDynamicCast(AppleCLCD, provider);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	if (fFB != NULL && fFB->fJ7Display) {
++		if (vm_map_is_64bit(get_task_map(fTask)) || !IOUserClient::start(provider)) {
++			fFB = NULL;
++			return false;
++		}
++		bzero(fJ7Ports, sizeof(fJ7Ports));
++		bzero(fFunc, sizeof(fFunc));
++		bzero(fRefcon, sizeof(fRefcon));
++		fFB->addClient(this);
++		return true;
++	}
++#endif
+ 	if (fFB == NULL || !IOUserClient::start(provider)) {
+ 		return false;
+ 	}
+@@ -2173,6 +2287,20 @@ IOMobileFramebufferUserClient::clientClose(void)
+ {
+ 	if (fFB != NULL) {
+ 		fFB->removeClient(this);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++		if (fFB->fJ7Display) {
++			mach_port_t ports[3];
++			IOLockLock(fFB->fLock);
++			memcpy(ports, fJ7Ports, sizeof(ports));
++			bzero(fJ7Ports, sizeof(fJ7Ports));
++			IOLockUnlock(fFB->fLock);
++			for (mach_port_t port : ports) {
++				releaseNotificationPort(port);
++			}
++			terminate();
++			return kIOReturnSuccess;
++		}
++#endif
+ 		IOLockLock(fFB->fLock);
+ 		mach_port_t old = fPort;
+ 		fPort = MACH_PORT_NULL;
+@@ -2189,6 +2317,11 @@ IOReturn
+ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, __unused UInt32 type,
+     __unused io_user_reference_t refCon)
+ {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	if (fFB->fJ7Display) {
++		return registerJ7NotificationPort(port, type, refCon);
++	}
++#endif
+ 	mach_port_t old;
+ 	IOLockLock(fFB->fLock);
+ 	old = fPort;
+@@ -2223,16 +2356,156 @@ void
+ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uint32_t count)
+ {
+ 	OSAsyncReference64 ref;
+-
+-	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort == MACH_PORT_NULL) {
++	mach_port_t port;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	if (fFB->fJ7Display) {
++		if (type >= sizeof(fJ7Ports) / sizeof(fJ7Ports[0])) {
++			return;
++		}
++		port = fJ7Ports[type];
++	} else
++#endif
++	{
++		port = fPort;
++	}
++	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0 || port == MACH_PORT_NULL) {
+ 		return;
+ 	}
+ 	bzero(ref, sizeof(ref));
+-	setAsyncReference64(ref, fPort, (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
++	setAsyncReference64(ref, port, (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
+ 	sendAsyncResult64WithOptions(ref, kIOReturnSuccess, (io_user_reference_t *)values, count,
+ 	    kIOUserNotifyOptionCanDrop);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++IOReturn
++IOMobileFramebufferUserClient::registerJ7NotificationPort(mach_port_t port, UInt32 type,
++    io_user_reference_t refCon)
++{
++	if (current_task() != fTask) {
++		return kIOReturnNotPermitted;
++	}
++	if (type >= sizeof(fJ7Ports) / sizeof(fJ7Ports[0])) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fFB->fLock);
++	mach_port_t old = fJ7Ports[type];
++	fJ7Ports[type] = port;
++	IOLockUnlock(fFB->fLock);
++	releaseNotificationPort(old);
++	IOLog("J7 IOMFB notification port type=%u present=%d ref=0x%llx\n",
++	    type, port != MACH_PORT_NULL, (unsigned long long)refCon);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMethodArguments *args)
++{
++	constexpr uint32_t swapSize = 0xd8;
++	uint32_t input = 0, output = 0, structure = 0;
++	uint64_t values[2] = {};
++	IOReturn result = kIOReturnSuccess;
++	const uint32_t outputCapacity = args->scalarOutputCount;
++	const uint32_t structureCapacity = args->structureOutputSize;
++	const bool isOwner = current_task() == fTask;
++
++	switch (selector) {
++	case kSweetFBGetLayerDefaultSurface: case kSweetFBSwapBegin:
++	case kSweetFBGetID: case kSweetFBIsMainDisplay:
++		output = 1;
++		break;
++	case kSweetFBGetDisplaySize:
++		output = 2;
++		break;
++	case kSweetFBSwapEnd:
++		structure = swapSize;
++		break;
++	case kSweetFBSwapWait:
++		input = 3;
++		break;
++	case kSweetFBRequestPowerChange: case 0x16: // SetDisplayDevice
++		input = 1;
++		break;
++	case 0x09: case 0x0f: case 0x15: case 0x20: // VSync, debug flags, hotplug, CRC
++		input = 2;
++		break;
++	default:
++		result = kIOReturnUnsupported;
++		break;
++	}
++
++	if (!isOwner) {
++		result = kIOReturnNotPermitted;
++	} else if (result == kIOReturnSuccess &&
++	    (args->scalarInputCount != input || outputCapacity < output ||
++	    args->structureInputSize != structure || args->structureInputDescriptor != NULL ||
++	    args->structureOutputDescriptor != NULL || (output != 0 && args->scalarOutput == NULL) ||
++	    (structure != 0 && args->structureInput == NULL) ||
++	    (input != 0 && args->scalarInput == NULL))) {
++		result = kIOReturnBadArgument;
++	}
++
++	if (result == kIOReturnSuccess) {
++		switch (selector) {
++		case kSweetFBGetLayerDefaultSurface:
++			result = kIOReturnNotFound;
++			break;
++		case kSweetFBSwapBegin:
++			IOLockLock(fFB->fLock);
++			values[0] = ++fFB->fSwapID;
++			IOLockUnlock(fFB->fLock);
++			break;
++		case kSweetFBSwapEnd: {
++			uint32_t record[swapSize / sizeof(uint32_t)];
++			memcpy(record, args->structureInput, sizeof(record));
++			IOLog("J7 IOMFB swap id=%u surfaces=%u,%u,%u layers=0x%x flags=0x%x\n",
++			    record[0], record[1], record[2], record[3], record[0xb8 / 4], record[0xbc / 4]);
++			break;
++		}
++		case kSweetFBGetID: case kSweetFBIsMainDisplay:
++			values[0] = 1;
++			break;
++		case kSweetFBGetDisplaySize:
++			values[0] = fFB->fLogicalW;
++			values[1] = fFB->fLogicalH;
++			break;
++		case 0x09: case 0x15: case 0x20: {
++			uint32_t type = selector == 0x09 ? 0 : (selector == 0x15 ? 1 : 2);
++			IOLockLock(fFB->fLock);
++			fFunc[type] = args->scalarInput[0];
++			fRefcon[type] = args->scalarInput[1];
++			IOLockUnlock(fFB->fLock);
++			break;
++		}
++		default:
++			/* Wait, power and device controls acknowledge the request during discovery. */
++			break;
++		}
++	}
++
++	args->scalarOutputCount = result == kIOReturnSuccess ? output : 0;
++	args->structureOutputSize = 0;
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = values[i];
++	}
++	char scalars[16 * 17 + 1] = {};
++	if (isOwner && args->scalarInput != NULL) {
++		for (uint32_t i = 0; i < args->scalarInputCount && i < 16; i++) {
++			snprintf(scalars + i * 17, 18, " %016llx",
++			    (unsigned long long)args->scalarInput[i]);
++		}
++	}
++	IOLog("J7 IOMFB sel=0x%x in=%u/%u out=%u/%u cap=%u/%u rc=0x%x\n",
++	    selector, args->scalarInputCount, args->structureInputSize,
++	    args->scalarOutputCount, args->structureOutputSize, outputCapacity, structureCapacity, result);
++	if (scalars[0] != '\0' || args->scalarOutputCount != 0) {
++		IOLog("J7 IOMFB sel=0x%x args=[%s ] out=%llx,%llx\n", selector, scalars,
++		    (unsigned long long)values[0], (unsigned long long)values[1]);
++	}
++	return result;
++}
++#endif
++
+ static uint64_t sweet_fb_logged;        /* selectors already logged (< 64) */
+ 
+ IOReturn
+@@ -2240,6 +2513,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+     __unused void *reference)
+ {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	if (fFB->fJ7Display) {
++		return j7DisplayMethod(selector, args);
++	}
++#endif
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t out[2] = { 0, 0 };
+ 	uint32_t outCount = 0;
+diff --git a/osfmk/device/device.defs b/osfmk/device/device.defs
+index b03ddbc87157e2a8d416c461f424fba2df606e2c..4f52786f7eec5127db63d2078a4fcedac353a02a 100644
+--- a/osfmk/device/device.defs
++++ b/osfmk/device/device.defs
+@@ -92,6 +92,11 @@ type reply_port_t = MACH_MSG_TYPE_MAKE_SEND_ONCE | polymorphic
+ 
+ type io_name_t            = c_string[*:128];
+ type io_string_t          = c_string[*:512];
++#if KERNEL_SERVER
++/* Preserve c_string's wire offset and count, and pass both to the server. */
++type iokit_inline_matching_t = array[*:512] of char
++    ctype: io_string_t;
++#endif
+ type io_string_inband_t   = c_string[*:4096];
+ type io_struct_inband_t   = array[*:4096] of char;
+ type io_buf_ptr_t	  = ^array[] of MACH_MSG_TYPE_INTEGER_8;
+@@ -170,7 +175,12 @@ routine io_iterator_reset(
+ 
+ routine io_service_get_matching_services(
+ 	    main_port		: mach_port_t;
++#if KERNEL_SERVER
++	in  matching_offset	: uint32_t;
++	in  matching		: iokit_inline_matching_t;
++#else
+ 	in  matching		: io_string_t;
++#endif
+ 	out existing		: io_object_t
+ 	);
+ 
+@@ -713,7 +723,12 @@ routine io_connect_method_var_output(
+ 
+ routine io_service_get_matching_service(
+ 	    main_port		: mach_port_t;
++#if KERNEL_SERVER
++	in  matching_offset	: uint32_t;
++	in  matching		: iokit_inline_matching_t;
++#else
+ 	in  matching		: io_string_t;
++#endif
+ 	out service		: io_object_t
+ 	);
+ 
