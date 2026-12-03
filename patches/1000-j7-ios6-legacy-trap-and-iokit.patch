@@ -1,0 +1,241 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 6bbc2c28ac880ca935695e8d536a0f26d69ed4bc..a98b91a0f1bc0c3dd9e19d90a98e5e9c9176ea42 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -785,10 +785,27 @@ unix_syscall(
+ 		    (unsigned int)code, (int)uthread->uu_arg[0],
+ 		    (int)uthread->uu_arg[2], (int)uthread->uu_arg[4]);
+ 	}
++#endif
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	const bool invalid_syscall = callp->sy_call == sysent[SYS_invalid].sy_call;
++	if (invalid_syscall && is_saved_state32(state)) {
++		int ios_init = 0;
++		if (PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++			printf("J7 invalid BSD syscall pid=%d syscall=%u\n", proc_pid(proc), (unsigned int)code);
++		}
++	}
+ #endif
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	if (!invalid_syscall && error == ENOSYS && is_saved_state32(state)) {
++		int ios_init = 0;
++		if (PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++			printf("J7 BSD ENOSYS pid=%d syscall=%u\n", proc_pid(proc), (unsigned int)code);
++		}
++	}
++#endif
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	if (workqueue_trace != 0) {
+ 		printf("J7 wq #%u %s[%d] sc=%u errno=%d rc=%d registered=%d wqthread=%d queue=%d\n",
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 5220dcd0600cec5ad6af078dd32749c910b62732..ef29c030984a54b55f1ec7b1455ae99abaa2f8c9 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2725,15 +2725,14 @@ internal_io_service_get_matching_services(
+ }
+ 
+ static kern_return_t
+-j7_iokit_inline_matching_check(mach_port_t master, uint32_t offset,
++j7_iokit_inline_matching_check(mach_port_t master,
+     const char *matching, mach_msg_type_number_t count)
+ {
+ 	if (master != main_device_port) {
+ 		return kIOReturnNotPrivileged;
+ 	}
+-	/* MIG bounds count by the inline request. XML parsing requires a C string. */
+-	if (offset != 0 || count == 0 || count > sizeof(io_string_t) ||
+-	    matching[count - 1] != '\0') {
++	/* MIG bounds count by the message. 10B329 leaves the string offset unspecified. */
++	if (count == 0 || count > sizeof(io_string_t) || matching[count - 1] != '\0') {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	return kIOReturnSuccess;
+@@ -2743,7 +2742,7 @@ j7_iokit_inline_matching_check(mach_port_t master, uint32_t offset,
+ kern_return_t
+ is_io_service_get_matching_services(
+ 	mach_port_t main_port,
+-	uint32_t matching_offset,
++	__unused uint32_t matching_offset,
+ 	io_string_t matching,
+ 	mach_msg_type_number_t matching_count,
+ 	io_iterator_t *existing )
+@@ -2751,8 +2750,7 @@ is_io_service_get_matching_services(
+ 	if (!j7_iokit_legacy_task()) {
+ 		return kIOReturnUnsupported;
+ 	}
+-	kern_return_t result = j7_iokit_inline_matching_check(main_port, matching_offset,
+-	    matching, matching_count);
++	kern_return_t result = j7_iokit_inline_matching_check(main_port, matching, matching_count);
+ 	if (result != kIOReturnSuccess) {
+ 		return result;
+ 	}
+@@ -2856,7 +2854,7 @@ internal_io_service_get_matching_service(
+ kern_return_t
+ is_io_service_get_matching_service(
+ 	mach_port_t main_port,
+-	uint32_t matching_offset,
++	__unused uint32_t matching_offset,
+ 	io_string_t matching,
+ 	mach_msg_type_number_t matching_count,
+ 	io_service_t *service )
+@@ -2864,8 +2862,7 @@ is_io_service_get_matching_service(
+ 	if (!j7_iokit_legacy_task()) {
+ 		return kIOReturnUnsupported;
+ 	}
+-	kern_return_t result = j7_iokit_inline_matching_check(main_port, matching_offset,
+-	    matching, matching_count);
++	kern_return_t result = j7_iokit_inline_matching_check(main_port, matching, matching_count);
+ 	if (result != kIOReturnSuccess) {
+ 		return result;
+ 	}
+@@ -3025,14 +3022,34 @@ internal_io_service_add_notification(
+ kern_return_t
+ is_io_service_add_notification(
+ 	mach_port_t main_port,
++	__unused uint32_t notification_offset,
+ 	io_name_t notification_type,
++	mach_msg_type_number_t notification_count,
++	__unused uint32_t matching_offset,
+ 	io_string_t matching,
++	mach_msg_type_number_t matching_count,
+ 	mach_port_t port,
+ 	io_async_ref_t reference,
+ 	mach_msg_type_number_t referenceCnt,
+-	io_object_t * notification )
++	io_object_t *notification )
+ {
+-	return kIOReturnUnsupported;
++	if (!j7_iokit_legacy_task()) {
++		return kIOReturnUnsupported;
++	}
++	kern_return_t result = j7_iokit_inline_matching_check(main_port, matching, matching_count);
++	if (result != kIOReturnSuccess) {
++		return result;
++	}
++	if (notification_count == 0 || notification_count > sizeof(io_name_t) ||
++	    notification_type[notification_count - 1] != '\0' || referenceCnt > ASYNC_REF_COUNT) {
++		return kIOReturnBadArgument;
++	}
++	io_async_ref_t refs = {};
++	memcpy(refs, reference, referenceCnt * sizeof(refs[0]));
++	result = internal_io_service_add_notification(main_port, notification_type, matching,
++	    matching_count, port, refs, sizeof(refs), false, notification);
++	IOLog("J7 IOKit matching notification -> 0x%x\n", result);
++	return result;
+ }
+ 
+ /* Routine io_service_add_notification_64 */
+@@ -3196,8 +3213,7 @@ is_io_service_add_notification_old(
+ 	natural_t ref,
+ 	io_object_t * notification )
+ {
+-	return is_io_service_add_notification( main_port, notification_type,
+-	           matching, port, &ref, 1, notification );
++	return kIOReturnUnsupported;
+ }
+ 
+ 
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+index 6cb830dae3556582753c78d34347a7ad5513d0cf..9648b5b8043b6cbd3aeea154850d51dea36c4399 100644
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -31,6 +31,7 @@
+ 
+ #include <mach/kern_return.h>
+ #include <mach/mach_traps.h>
++#include <mach/message.h>
+ #include <mach/vm_param.h>
+ 
+ #include <kern/bits.h>
+@@ -48,6 +49,8 @@
+ #include <vm/vm_kern.h>
+ #include <mach/thread_status.h>
+ #include <vm/pmap.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/arm64/board_config.h>
+ 
+ #include <sys/kdebug.h>
+ 
+@@ -189,19 +192,19 @@ mach_syscall(struct arm_saved_state *state)
+ 		.arg8 = 0,
+ 		.arg9 = 0
+ 	};
+-	int call_number = get_saved_state_svc_number(state);
++	const int trap_number = get_saved_state_svc_number(state);
++	int call_number;
+ 	int64_t exc_code;
+ 	int argc;
+ 
+ 	struct uthread *ut = get_bsdthread_info(current_thread());
+ 	uthread_reset_proc_refcount(ut);
+ 
+-	assert(call_number < 0); /* Otherwise it would be a Unix syscall */
+-	call_number = -call_number;
+-
+-	if (call_number >= MACH_TRAP_TABLE_COUNT) {
++	assert(trap_number < 0); /* Otherwise it would be a Unix syscall */
++	if (trap_number <= -MACH_TRAP_TABLE_COUNT) {
+ 		goto bad;
+ 	}
++	call_number = -trap_number;
+ 
+ 	DEBUG_KPRINT_SYSCALL_MACH(
+ 		"mach_syscall: code=%d(%s) (pid %d, tid %lld)\n",
+@@ -303,7 +306,24 @@ skip_machcall:
+ 	return;
+ 
+ bad:
+-	exc_code = call_number;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	if (is_saved_state32(state)) {
++		int ios_init = 0;
++		if (PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++			/* 10B329 libsystem retries these traps as MIG on INVALID_DEST. */
++			const bool mig_fallback = trap_number == -10 || trap_number == -12 ||
++			    trap_number == -14 || (trap_number >= -23 && trap_number <= -16);
++			printf("J7 invalid Mach trap pid=%d trap=%d action=%s\n",
++			    proc_pid(current_proc()), trap_number, mig_fallback ? "MIG" : "exception");
++			if (mig_fallback) {
++				arm_set_mach_syscall_ret(state, MACH_SEND_INVALID_DEST);
++				uthread_assert_zero_proc_refcount(ut);
++				return;
++			}
++		}
++	}
++#endif
++	exc_code = -(int64_t)trap_number;
+ 	exception_triage(EXC_SYSCALL, &exc_code, 1);
+ 	/* NOTREACHED */
+ 	panic("Returned from exception_triage()?");
+diff --git a/osfmk/device/device.defs b/osfmk/device/device.defs
+index 4f52786f7eec5127db63d2078a4fcedac353a02a..72f2bdea075b8ecce3db5ced9e2a026f718aac34 100644
+--- a/osfmk/device/device.defs
++++ b/osfmk/device/device.defs
+@@ -96,6 +96,8 @@ type io_string_t          = c_string[*:512];
+ /* Preserve c_string's wire offset and count, and pass both to the server. */
+ type iokit_inline_matching_t = array[*:512] of char
+     ctype: io_string_t;
++type iokit_inline_notification_t = array[*:128] of char
++    ctype: io_name_t;
+ #endif
+ type io_string_inband_t   = c_string[*:4096];
+ type io_struct_inband_t   = array[*:4096] of char;
+@@ -483,8 +485,15 @@ skip;
+ #if IOKIT_ALL_IPC || __ILP32__
+ routine io_service_add_notification(
+ 	    main_port		: mach_port_t;
++#if KERNEL_SERVER
++	in  notification_offset : uint32_t;
++	in  notification_type	: iokit_inline_notification_t;
++	in  matching_offset	: uint32_t;
++	in  matching		: iokit_inline_matching_t;
++#else
+ 	in  notification_type	: io_name_t;
+ 	in  matching		: io_string_t;
++#endif
+ 	in  wake_port		: mach_port_make_send_t;
+ 	in  reference		: io_async_ref_t;
+ 	out notification	: io_object_t
