@@ -1,0 +1,72 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 83502f58c5529613ac71fd0c0e0d8230bf1bad3c..89cbaf221b4cb559784a1d94d98b3ef80b73adb4 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -221,6 +221,8 @@ public:
+ 	void flip(void);
+ 	bool fJ7Display;
+ 	bool fJ7Painted;
++	bool fJ7SelfTestOnOpen;
++	uint64_t fJ7SelfTestDeadline;
+ 	uint32_t fJ7Background;
+ 	bool startJ7Display(void);
+ 	static void j7VsyncFired(OSObject *owner, IOTimerEventSource *sender);
+@@ -527,6 +529,10 @@ AppleCLCD::startJ7Display(void)
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+ 	fJ7Painted = false;
++	int selfTest = 0;
++	fJ7SelfTestOnOpen = PE_parse_boot_argn("j7fbtest", &selfTest, sizeof(selfTest)) &&
++	    selfTest == 1;
++	fJ7SelfTestDeadline = 0;
+ 	fJ7Background = 0xff000000u;
+ 	fVsyncCount = 0;
+ 	fSwapID = 0;
+@@ -566,12 +572,27 @@ AppleCLCD::j7VsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32), 0, 0,
+ 	};
++	constexpr uint32_t selfTestColor = 0xff202020u;
+ 	IOLockLock(fb->fLock);
++	const bool selfTestDue = fb->fJ7SelfTestDeadline != 0 && now >= fb->fJ7SelfTestDeadline;
++	uint32_t rows = 0;
++	if (selfTestDue) {
++		fb->fJ7SelfTestDeadline = 0;
++		rows = j7_fbcon_present(fb->fPhys, fb->fWidth, fb->fHeight, fb->fRowBytes, selfTestColor);
++		if (rows != 0) {
++			/* The next real SwapEnd must apply its own background. */
++			fb->fJ7Painted = false;
++		}
++	}
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		auto *client = static_cast<IOMobileFramebufferUserClient *>(fb->fClients->getObject(i));
+ 		client->notify(0, values, sizeof(values) / sizeof(values[0]));
+ 	}
+ 	IOLockUnlock(fb->fLock);
++	if (selfTestDue) {
++		IOLog("J7 IOMFB selftest scanout=%s rows=%u color=0x%08x\n",
++		    rows != 0 ? "painted" : "unavailable", rows, selfTestColor);
++	}
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ }
+ #endif
+@@ -2278,6 +2299,19 @@ IOMobileFramebufferUserClient::start(IOService *provider)
+ 		bzero(fFunc, sizeof(fFunc));
+ 		bzero(fRefcon, sizeof(fRefcon));
+ 		fFB->addClient(this);
++		if (!task_get_64bit_data(fTask)) {
++			bool armed = false;
++			IOLockLock(fFB->fLock);
++			if (fFB->fJ7SelfTestOnOpen) {
++				fFB->fJ7SelfTestOnOpen = false;
++				clock_interval_to_deadline(20, NSEC_PER_SEC, &fFB->fJ7SelfTestDeadline);
++				armed = true;
++			}
++			IOLockUnlock(fFB->fLock);
++			if (armed) {
++				IOLog("J7 IOMFB selftest armed delay=20s\n");
++			}
++		}
+ 		return true;
+ 	}
+ #endif

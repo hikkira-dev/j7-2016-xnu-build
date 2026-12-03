@@ -47,7 +47,9 @@ jobs:
             patches/1000-j7-ios6-legacy-trap-and-iokit.patch \
             patches/1010-j7-ios6-backboardd-wait-detail.patch \
             patches/1020-j7-ios6-stage3a-swap-background.patch \
-            patches/1030-j7-ios6-stage3a-rgb-and-paced-waits.patch dxb/patches/
+            patches/1030-j7-ios6-stage3a-rgb-and-paced-waits.patch \
+            patches/1040-j7-ios6-framebuffer-self-test.patch \
+            patches/1050-j7-ios6-iomfb-counts.patch dxb/patches/
 
           python3 - dxb/build.sh <<'PY'
           import sys
@@ -92,6 +94,8 @@ jobs:
       - name: Verify patch and collect kernel
         run: |
           set -eu
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1050-j7-ios6-iomfb-counts.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1040-j7-ios6-framebuffer-self-test.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1030-j7-ios6-stage3a-rgb-and-paced-waits.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1020-j7-ios6-stage3a-swap-background.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1010-j7-ios6-backboardd-wait-detail.patch"
@@ -119,6 +123,8 @@ jobs:
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1010-j7-ios6-backboardd-wait-detail.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1020-j7-ios6-stage3a-swap-background.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1030-j7-ios6-stage3a-rgb-and-paced-waits.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1040-j7-ios6-framebuffer-self-test.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1050-j7-ios6-iomfb-counts.patch"
           kernel=dxb/fakeroot/System/Library/Kernels/kernel.development.a5xelte
           test -s "$kernel"
           mkdir -p out
