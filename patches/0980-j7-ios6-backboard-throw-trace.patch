@@ -1,0 +1,150 @@
+diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
+index 8767164..cf1df54 100644
+--- a/bsd/kern/uipc_syscalls.c
++++ b/bsd/kern/uipc_syscalls.c
+@@ -88,7 +88,10 @@
+ #include <sys/kernel.h>
+ #include <sys/uio_internal.h>
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++#include <arm/thread.h>
++#include <kern/thread.h>
+ #include <sys/un.h>
++#include <vm/vm_shared_region.h>
+ #endif
+ #include <sys/kauth.h>
+ #include <kern/task.h>
+@@ -1305,6 +1308,123 @@ j7_syslog_address(const struct sockaddr *address)
+ 	       memcmp(sun->sun_path, "/private/var/run/syslog", length) == 0);
+ }
+ 
++/* 10B329 libc++abi ARMv7 frames, relative to the shared cache base. */
++#define J7_CXA_THROW_RETURN 0x087f4512u
++#define J7_TERMINATE_RETURN_MIN 0x087f3110u
++#define J7_TERMINATE_RETURN_MAX 0x087f3118u
++
++struct j7_exception_frame {
++	uint32_t prev;
++	uint32_t lr;
++};
++
++static __attribute__((noinline)) void
++j7_trace_backboard_type(uint32_t fp, uint32_t throw_caller)
++{
++	uint32_t unwind;
++	uint32_t exception_class[2];
++	uint32_t typeinfo;
++	uint32_t type_name;
++	char name[96];
++	size_t done = 0;
++
++	/* terminate's callee saved r4 at fp-12. __cxa_throw held &unwind_header in r4. */
++	if (copyin((user_addr_t)fp - 12, &unwind, sizeof(unwind)) != 0 ||
++	    unwind < 0x30 || (unwind & 3) != 0 ||
++	    copyin(unwind, exception_class, sizeof(exception_class)) != 0 ||
++	    exception_class[0] != 0x432b2b00u || exception_class[1] != 0x474e5543u ||
++	    copyin((user_addr_t)unwind - 0x30, &typeinfo, sizeof(typeinfo)) != 0 ||
++	    typeinfo == 0 || (typeinfo & 3) != 0 || typeinfo > UINT32_MAX - 8 ||
++	    copyin((user_addr_t)typeinfo + 4, &type_name, sizeof(type_name)) != 0 || type_name == 0 ||
++	    copyinstr(type_name, name, sizeof(name), &done) != 0) {
++		printf("J7 throw caller=%08x type=?\n", throw_caller);
++		return;
++	}
++
++	for (size_t i = 0; i + 1 < done; i++) {
++		unsigned char ch = (unsigned char)name[i];
++		if (ch < 0x20 || ch > 0x7e) {
++			name[i] = '?';
++		}
++	}
++	printf("J7 throw caller=%08x type=%s\n", throw_caller, name);
++}
++
++static void
++j7_trace_backboard_throw(proc_t p)
++{
++	thread_t thread = current_thread();
++	arm_saved_state_t *state = find_user_regs(thread);
++	if (state == NULL || !is_saved_state32(state)) {
++		return;
++	}
++	const arm_saved_state32_t *regs = saved_state32(state);
++	vm_shared_region_t region = vm_shared_region_get(current_task());
++	mach_vm_offset_t cache_base = 0;
++	if (region != NULL) {
++		vm_shared_region_start_address(region, &cache_base, NULL);
++		vm_shared_region_deallocate(region);
++	}
++
++	printf("J7 terminate %s[%d] tid=%llu pc=%08x lr=%08x fp=%08x cache=%#llx\n",
++	    p->p_comm, proc_getpid(p), (unsigned long long)thread_tid(thread),
++	    regs->pc, regs->lr, regs->r[7], (unsigned long long)cache_base);
++
++	/* Darwin ARMv7 frame records are two 32-bit words at r7. */
++	uint32_t fp = regs->r[7];
++	uint32_t saved_r4_fp = 0;
++	bool next_is_throw = false;
++	uint32_t throw_caller = 0;
++	uint32_t type_frame = 0;
++	uint32_t frames[24] = {0};
++	unsigned int count = 0;
++	while (count < sizeof(frames) / sizeof(frames[0])) {
++		struct j7_exception_frame frame;
++		if ((fp & 3) != 0 || fp < regs->sp || fp > UINT32_MAX - sizeof(frame) ||
++		    (uint64_t)fp - regs->sp > 0x100000 ||
++		    copyin(fp, &frame, sizeof(frame)) != 0) {
++			break;
++		}
++
++		frames[count++] = frame.lr;
++		if (next_is_throw) {
++			throw_caller = frame.lr;
++			type_frame = saved_r4_fp;
++			next_is_throw = false;
++		}
++
++		uint32_t ret = frame.lr & ~1u;
++		if (cache_base != 0 && ret >= cache_base) {
++			const uint64_t offset = ret - cache_base;
++			if (offset >= J7_TERMINATE_RETURN_MIN && offset < J7_TERMINATE_RETURN_MAX &&
++			    (uint64_t)fp >= (uint64_t)regs->sp + 12) {
++				saved_r4_fp = fp;
++			} else if (offset == J7_CXA_THROW_RETURN && saved_r4_fp != 0 && type_frame == 0) {
++				next_is_throw = true;
++			} else {
++				saved_r4_fp = 0;
++			}
++		} else {
++			saved_r4_fp = 0;
++		}
++
++		if (frame.prev <= fp || frame.lr == 0) {
++			break;
++		}
++		fp = frame.prev;
++	}
++	printf("J7 terminate frames=%u\n", count);
++	for (unsigned int i = 0; i < count; i += 4) {
++		printf("J7 terminate bt[%u]=%08x %08x %08x %08x\n",
++		    i, frames[i], frames[i + 1], frames[i + 2], frames[i + 3]);
++	}
++	if (type_frame != 0) {
++		j7_trace_backboard_type(type_frame, throw_caller);
++	} else {
++		printf("J7 throw caller=? type=?\n");
++	}
++}
++
+ void
+ j7_trace_write_payload(proc_t p, int fd, struct socket *so,
+     const struct sockaddr *to, uio_t uio)
+@@ -1373,6 +1493,10 @@ j7_trace_write_payload(proc_t p, int fd, struct socket *so,
+ 	printf("J7 text %s[%d] fd=%d target=%s bytes=%zu/%lld %s\n",
+ 	    p->p_comm, proc_getpid(p), fd, stderr_write ? "stderr" : "syslog",
+ 	    count, (long long)uio_resid(uio), (char *)text);
++	if (stderr_write && strcmp(p->p_comm, "backboardd") == 0 &&
++	    strcmp((char *)text, "terminate called throwing an exception") == 0) {
++		j7_trace_backboard_throw(p);
++	}
+ }
+ #endif
+ 

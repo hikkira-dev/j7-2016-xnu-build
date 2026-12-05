@@ -1,0 +1,183 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 6980de0..36b1263 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1349,16 +1349,19 @@ j7_proc_snapshot_schedule(void)
+ 
+ static LCK_GRP_DECLARE(j7_amfi_group, "j7 amfi trace");
+ static LCK_SPIN_DECLARE(j7_amfi_lock, &j7_amfi_group);
+-enum j7_amfi_step { J7_AMFI_MATCH, J7_AMFI_OPEN, J7_AMFI_SELECTOR1, J7_AMFI_STEPS };
++enum j7_amfi_step {
++	J7_AMFI_MATCH, J7_AMFI_OPEN, J7_AMFI_SELECTOR0, J7_AMFI_SELECTOR1, J7_AMFI_STEPS
++};
+ struct j7_amfi_result {
+ 	uint32_t count;
+ 	kern_return_t last;
++	uint32_t reason;
+ };
+ static struct j7_amfi_trace {
+ 	uint64_t identity;
+ 	pid_t pid;
+ 	struct j7_amfi_result step[J7_AMFI_STEPS];
+-	uint32_t reply_size, keys;
++	uint32_t reply_size[2], keys[2];
+ 	char comm[17];
+ } j7_amfi_traces[24];
+ static unsigned int j7_amfi_used;
+@@ -1367,10 +1370,11 @@ static bool j7_amfi_printed_reply;
+ 
+ void j7_amfi_match_record(kern_return_t result);
+ void j7_amfi_open_record(kern_return_t result);
+-void j7_amfi_method_record(kern_return_t result, const char *plist, uint32_t reply_size, uint32_t keys);
++void j7_amfi_method_record(uint32_t selector, kern_return_t result, uint32_t reason,
++    const char *plist, uint32_t reply_size, uint32_t keys);
+ 
+ static void
+-j7_amfi_record(enum j7_amfi_step step, kern_return_t result,
++j7_amfi_record(enum j7_amfi_step step, kern_return_t result, uint32_t reason,
+     const char *plist, uint32_t reply_size, uint32_t keys)
+ {
+ 	proc_t p = current_proc();
+@@ -1397,14 +1401,15 @@ j7_amfi_record(enum j7_amfi_step step, kern_return_t result,
+ 			entry->step[step].count++;
+ 		}
+ 		entry->step[step].last = result;
+-		if (step == J7_AMFI_SELECTOR1) {
+-			entry->reply_size = reply_size;
+-			entry->keys = keys;
++		entry->step[step].reason = reason;
++		if (step >= J7_AMFI_SELECTOR0) {
++			entry->reply_size[step - J7_AMFI_SELECTOR0] = reply_size;
++			entry->keys[step - J7_AMFI_SELECTOR0] = keys;
+ 		}
+ 	} else {
+ 		j7_amfi_full = true;
+ 	}
+-	if (step == J7_AMFI_SELECTOR1 && result == KERN_SUCCESS && plist != NULL &&
++	if (step >= J7_AMFI_SELECTOR0 && result == KERN_SUCCESS && plist != NULL &&
+ 	    reply_size != 0 && !j7_amfi_printed_reply) {
+ 		j7_amfi_printed_reply = print_reply = true;
+ 	}
+@@ -1421,19 +1426,23 @@ j7_amfi_record(enum j7_amfi_step step, kern_return_t result,
+ void
+ j7_amfi_match_record(kern_return_t result)
+ {
+-	j7_amfi_record(J7_AMFI_MATCH, result, NULL, 0, 0);
++	j7_amfi_record(J7_AMFI_MATCH, result, 0, NULL, 0, 0);
+ }
+ 
+ void
+ j7_amfi_open_record(kern_return_t result)
+ {
+-	j7_amfi_record(J7_AMFI_OPEN, result, NULL, 0, 0);
++	j7_amfi_record(J7_AMFI_OPEN, result, 0, NULL, 0, 0);
+ }
+ 
+ void
+-j7_amfi_method_record(kern_return_t result, const char *plist, uint32_t reply_size, uint32_t keys)
++j7_amfi_method_record(uint32_t selector, kern_return_t result, uint32_t reason,
++    const char *plist, uint32_t reply_size, uint32_t keys)
+ {
+-	j7_amfi_record(J7_AMFI_SELECTOR1, result, plist, reply_size, keys);
++	if (selector <= 1) {
++		j7_amfi_record(selector == 0 ? J7_AMFI_SELECTOR0 : J7_AMFI_SELECTOR1,
++		    result, reason, plist, reply_size, keys);
++	}
+ }
+ 
+ static void
+@@ -1451,11 +1460,13 @@ j7_amfi_snapshot(unsigned int seconds)
+ 		const struct j7_amfi_trace *entry = &entries[i];
+ 		const struct j7_amfi_result *step = entry->step;
+ 		delay_for_interval(150, NSEC_PER_MSEC);
+-		printf("J7 AMFI %d %.16s m%u/%x o%u/%x s1%u/%x b%u k%u\n",
++		printf("J7 AMFI %d %.16s m%u/%x o%u/%x s0=%u/%x/r%u b%u k%u s1=%u/%x/r%u b%u k%u\n",
+ 		    entry->pid, entry->comm, step[J7_AMFI_MATCH].count, (unsigned int)step[J7_AMFI_MATCH].last,
+ 		    step[J7_AMFI_OPEN].count, (unsigned int)step[J7_AMFI_OPEN].last,
++		    step[J7_AMFI_SELECTOR0].count, (unsigned int)step[J7_AMFI_SELECTOR0].last,
++		    step[J7_AMFI_SELECTOR0].reason, entry->reply_size[0], entry->keys[0],
+ 		    step[J7_AMFI_SELECTOR1].count, (unsigned int)step[J7_AMFI_SELECTOR1].last,
+-		    entry->reply_size, entry->keys);
++		    step[J7_AMFI_SELECTOR1].reason, entry->reply_size[1], entry->keys[1]);
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 382f626..1cd7528 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -469,8 +469,15 @@ j7_amfi_diagnostics_enabled()
+ 	       PE_parse_boot_argn("j7arm32", &armv7, sizeof(armv7)) && armv7 == 1;
+ }
+ 
+-extern "C" void j7_amfi_method_record(kern_return_t result, const char *plist,
+-    uint32_t reply_size, uint32_t keys);
++extern "C" void j7_amfi_method_record(uint32_t selector, kern_return_t result, uint32_t reason,
++    const char *plist, uint32_t reply_size, uint32_t keys);
++
++enum J7AMFIReason : uint32_t {
++	kJ7AMFIDiagnosticsOnly = 1,
++	kJ7AMFIWrongOwner,
++	kJ7AMFIInvalidArguments,
++	kJ7AMFIWrongPID,
++};
+ 
+ class AppleMobileFileIntegrityDiagnosticClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(AppleMobileFileIntegrityDiagnosticClient);
+@@ -497,27 +504,43 @@ public:
+ 	    IOExternalMethodDispatch *, OSObject *, void *) APPLE_KEXT_OVERRIDE
+ 	{
+ 		IOReturn result = kIOReturnUnsupported;
+-		uint32_t token[8] = {};
++		J7AMFIReason reason = kJ7AMFIDiagnosticsOnly;
++		const int caller = proc_selfpid();
++		uint32_t target = 0;
++		const uint32_t capacity = args->structureOutputSize;
+ 		if (current_task() != fTask) {
+ 			result = kIOReturnNotPermitted;
+-		} else if (selector == 1) {
+-			if (args->structureInput == NULL || args->structureInputDescriptor != NULL ||
+-			    args->structureInputSize != sizeof(token) ||
+-			    args->scalarInputCount != 0 || args->scalarOutputCount != 0) {
+-				result = kIOReturnBadArgument;
++			reason = kJ7AMFIWrongOwner;
++		} else if (selector <= 1) {
++			const bool inlineOutput = args->structureOutputDescriptor == NULL &&
++			    args->structureOutput != NULL && args->scalarOutputCount == 0;
++			const bool noInputDescriptor = args->structureInputDescriptor == NULL;
++			if (selector == 0 && inlineOutput && noInputDescriptor &&
++			    args->structureInputSize == 0 && args->scalarInputCount == 1 &&
++			    args->scalarInput != NULL && args->scalarInput[0] <= INT32_MAX) {
++				target = static_cast<uint32_t>(args->scalarInput[0]);
++				if (target != static_cast<uint32_t>(caller)) {
++					result = kIOReturnNotPermitted;
++					reason = kJ7AMFIWrongPID;
++				}
++			} else if (selector == 1 && inlineOutput && noInputDescriptor &&
++			    args->structureInput != NULL && args->structureInputSize == 8 * sizeof(uint32_t) &&
++			    args->scalarInputCount == 0) {
++				// Report the claimed token PID without using it for authorization.
++				const auto *token = static_cast<const uint8_t *>(args->structureInput);
++				memcpy(&target, token + 5 * sizeof(target), sizeof(target));
+ 			} else {
+-				// The token is user input. This service only traces the request.
+-				memcpy(token, args->structureInput, sizeof(token));
++				result = kIOReturnBadArgument;
++				reason = kJ7AMFIInvalidArguments;
+ 			}
+ 		}
+-		const uint32_t capacity = args->structureOutputSize;
+ 		args->structureOutputSize = 0;
+ 		args->scalarOutputCount = 0;
+-		if (selector == 1) {
+-			j7_amfi_method_record(result, NULL, 0, 0);
++		if (selector <= 1) {
++			j7_amfi_method_record(selector, result, reason, NULL, 0, 0);
+ 		}
+-		IOLog("J7 AMFI call pid=%d selector=%u tokenPid=%u rc=0x%x reply=0 capacity=%u\n",
+-		    proc_selfpid(), selector, token[5], result, capacity);
++		IOLog("J7 AMFI call pid=%d selector=%u target=%u rc=0x%x r=%u reply=0 cap=%u\n",
++		    caller, selector, target, result, reason, capacity);
+ 		return result;
+ 	}
+ };

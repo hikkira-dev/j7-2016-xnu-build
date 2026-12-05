@@ -1,0 +1,180 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index c2bcf85..d589313 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1185,23 +1185,24 @@ j7_iomfb_snapshot_counts(proc_t p)
+ 	delay_for_interval(45, NSEC_PER_MSEC);
+ }
+ 
+-/* Reserve slots for the probe so unrelated traffic cannot hide its requests. */
+-enum { J7_BB_PROBE_SLOTS = 8, J7_BB_MACH_SLOTS = 24 };
++/* Reserve slots for display services so unrelated traffic cannot hide them. */
++enum { J7_BB_DISPLAY_SLOTS = 8, J7_BB_MACH_SLOTS = 24 };
+ static LCK_GRP_DECLARE(j7_backboard_mach_group, "j7 backboard mach");
+ static LCK_SPIN_DECLARE(j7_backboard_mach_lock, &j7_backboard_mach_group);
+ static uint64_t j7_backboard_identity;
+ static struct j7_backboard_mach_count {
+ 	pid_t source;
++	pid_t audit_pid;
+ 	mach_msg_id_t id;
+ 	uint32_t count;
+ 	char comm[32];
+ } j7_backboard_mach_counts[J7_BB_MACH_SLOTS];
+ static bool j7_backboard_mach_full;
+ 
+-void j7_backboard_mach_post(pid_t destination, pid_t source, mach_msg_id_t id);
++void j7_backboard_mach_post(pid_t destination, pid_t source, pid_t audit_pid, mach_msg_id_t id);
+ 
+ void
+-j7_backboard_mach_post(pid_t destination, pid_t source, mach_msg_id_t id)
++j7_backboard_mach_post(pid_t destination, pid_t source, pid_t audit_pid, mach_msg_id_t id)
+ {
+ 	proc_t receiver = proc_find(destination);
+ 	if (receiver == PROC_NULL) {
+@@ -1219,9 +1220,9 @@ j7_backboard_mach_post(pid_t destination, pid_t source, mach_msg_id_t id)
+ 	if (source > 0) {
+ 		proc_name(source, comm, sizeof(comm));
+ 	}
+-	const bool probe = strcmp(comm, "j7-display-probe") == 0;
+-	const unsigned int first = probe ? 0 : J7_BB_PROBE_SLOTS;
+-	const unsigned int end = probe ? J7_BB_PROBE_SLOTS : J7_BB_MACH_SLOTS;
++	const bool display = id == 0x5b9169 || id == 0x5b916a;
++	const unsigned int first = display ? 0 : J7_BB_DISPLAY_SLOTS;
++	const unsigned int end = display ? J7_BB_DISPLAY_SLOTS : J7_BB_MACH_SLOTS;
+ 
+ 	lck_spin_lock(&j7_backboard_mach_lock);
+ 	if (identity < j7_backboard_identity) {
+@@ -1238,12 +1239,13 @@ j7_backboard_mach_post(pid_t destination, pid_t source, mach_msg_id_t id)
+ 		struct j7_backboard_mach_count *entry = &j7_backboard_mach_counts[i];
+ 		if (entry->count == 0) {
+ 			entry->source = source;
++			entry->audit_pid = audit_pid;
+ 			entry->id = id;
+ 			entry->count = 1;
+ 			strlcpy(entry->comm, comm[0] == '\0' ? "-" : comm, sizeof(entry->comm));
+ 			break;
+ 		}
+-		if (entry->source == source && entry->id == id) {
++		if (entry->source == source && entry->audit_pid == audit_pid && entry->id == id) {
+ 			if (entry->count < UINT32_MAX) {
+ 				entry->count++;
+ 			}
+@@ -1279,9 +1281,9 @@ j7_backboard_mach_snapshot(proc_t p, unsigned int seconds)
+ 	unsigned int i = 0;
+ 	for (; i < used; i++) {
+ 		const struct j7_backboard_mach_count *entry = &counts[i];
+-		char token[64];
+-		const int len = snprintf(token, sizeof(token), " %s[%d]/%#x=%u",
+-		    entry->comm, entry->source, (unsigned int)entry->id, entry->count);
++		char token[80];
++		const int len = snprintf(token, sizeof(token), " %.16s[%d/%d]/%#x=%u",
++		    entry->comm, entry->source, entry->audit_pid, (unsigned int)entry->id, entry->count);
+ 		if (len < 0 || (size_t)len >= sizeof(token)) {
+ 			break;
+ 		}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f12decf..d3f26e9 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2445,7 +2445,12 @@ IOReturn
+ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMethodArguments *args)
+ {
+ 	constexpr uint32_t swapSize = 0xd8;
+-	uint32_t input = 0, output = 0, structure = 0;
++#if DEVELOPMENT
++	constexpr uint32_t setGammaTable = 0x11;
++	constexpr uint32_t getGammaTable = 0x1b;
++	constexpr uint32_t gammaSize = 3 * 256 * sizeof(uint32_t);
++#endif
++	uint32_t input = 0, output = 0, structure = 0, outputStructure = 0;
+ 	uint64_t values[2] = {};
+ 	IOReturn result = kIOReturnSuccess;
+ 	const uint32_t outputCapacity = args->scalarOutputCount;
+@@ -2470,6 +2475,22 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 	case kSweetFBRequestPowerChange: case 0x16: // SetDisplayDevice
+ 		input = 1;
+ 		break;
++#if DEVELOPMENT
++	case setGammaTable: case getGammaTable: {
++		int iosInit = 0;
++		if (!legacy ||
++		    !PE_parse_boot_argn("j7iosinit", &iosInit, sizeof(iosInit)) || iosInit != 1) {
++			result = kIOReturnUnsupported;
++			break;
++		}
++		if (selector == setGammaTable) {
++			structure = gammaSize;
++		} else {
++			outputStructure = gammaSize;
++		}
++		break;
++	}
++#endif
+ 	case 0x13: // SetWhiteOnBlackMode
+ 		input = 1;
+ 		if (!legacy) {
+@@ -2491,6 +2512,7 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 	    args->structureInputSize != structure || args->structureInputDescriptor != NULL ||
+ 	    args->structureOutputDescriptor != NULL || (output != 0 && args->scalarOutput == NULL) ||
+ 	    (structure != 0 && args->structureInput == NULL) ||
++	    (outputStructure != 0 && (structureCapacity < outputStructure || args->structureOutput == NULL)) ||
+ 	    (input != 0 && args->scalarInput == NULL))) {
+ 		result = kIOReturnBadArgument;
+ 	}
+@@ -2551,6 +2573,24 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 			IOLockUnlock(fFB->fLock);
+ 			break;
+ 		}
++#if DEVELOPMENT
++		case getGammaTable: {
++			auto *table = static_cast<uint8_t *>(args->structureOutput);
++			for (uint32_t i = 0; i < 256; i++) {
++				const uint32_t word = ((i * 1023 / 256) << 10) | ((i + 1) * 1023 / 256);
++				for (uint32_t channel = 0; channel < 3; channel++) {
++					uint8_t *entry = table + (channel * 256 + i) * sizeof(word);
++					entry[0] = static_cast<uint8_t>(word);
++					entry[1] = static_cast<uint8_t>(word >> 8);
++					entry[2] = static_cast<uint8_t>(word >> 16);
++					entry[3] = 0;
++				}
++			}
++			break;
++		}
++		case setGammaTable:
++			break;
++#endif
+ 		default:
+ 			/* Wait, power and device controls acknowledge the request during discovery. */
+ 			break;
+@@ -2563,7 +2603,7 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 	}
+ #endif
+ 	args->scalarOutputCount = result == kIOReturnSuccess ? output : 0;
+-	args->structureOutputSize = 0;
++	args->structureOutputSize = result == kIOReturnSuccess ? outputStructure : 0;
+ 	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 		args->scalarOutput[i] = values[i];
+ 	}
+diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
+index d80d292..46afeff 100644
+--- a/osfmk/ipc/ipc_mqueue.c
++++ b/osfmk/ipc/ipc_mqueue.c
+@@ -588,7 +588,7 @@ ipc_mqueue_release_msgcount(ipc_mqueue_t port_mq)
+ }
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+-extern void j7_backboard_mach_post(pid_t destination, pid_t source, mach_msg_id_t id);
++extern void j7_backboard_mach_post(pid_t destination, pid_t source, pid_t audit_pid, mach_msg_id_t id);
+ #endif
+ 
+ /*
+@@ -812,7 +812,8 @@ out_unlock:
+ 	sender->j7_notify_posting = previous_posting;
+ 	if (trace_queue) {
+ 		if (!destroy_msg && trace.destination > 0) {
+-			j7_backboard_mach_post(trace.destination, trace.source, trace.header.msgh_id);
++			j7_backboard_mach_post(trace.destination, task_pid(current_task()),
++			    trace.source, trace.header.msgh_id);
+ 		}
+ 		j7_trace_ipc(destroy_msg ? "send dropped" : post, &trace,
+ 		    trace.header.msgh_size, destroy_msg ? MACH_SEND_INVALID_DEST : MACH_MSG_SUCCESS, depth, has_knote);

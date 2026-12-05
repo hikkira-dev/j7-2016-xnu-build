@@ -1,0 +1,342 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index f811ba5..8fd5a06 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2841,6 +2841,19 @@ internal_io_service_get_matching_service(
+ 		if (provider != NULL && provider->isEqualTo("AppleMobileFileIntegrity") &&
+ 		    j7_iokit_legacy_task()) {
+ 			j7_amfi_match_record(kr);
++			const auto *entry = OSDynamicCast(IOService, *service);
++			IOLog("J7 AMFI match pid=%d bytes=%u rc=0x%x name=%s class=%s\n",
++			    proc_selfpid(), matching_size, kr,
++			    entry != NULL ? entry->getName() : "-",
++			    *service ? (*service)->getMetaClass()->getClassName() : "-");
++			for (mach_msg_type_number_t offset = 0; offset < matching_size;) {
++				const unsigned int chunk = MIN(56u, matching_size - offset);
++				char line[57];
++				memcpy(line, matching + offset, chunk);
++				line[chunk] = '\0';
++				IOLog("J7 AMFI match XML +%u %s\n", offset, line);
++				offset += chunk;
++			}
+ 		}
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -4689,6 +4702,13 @@ is_io_service_open_extended(io_object_t service, task_t owningTask, uint32_t typ
+ 		IOLog("J7 IOKit open %s type=%u transport=0x%x result=0x%x\n",
+ 		    service != NULL ? service->getMetaClass()->getClassName() : "-",
+ 		    type, transport, transport == KERN_SUCCESS ? *result : transport);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++		if (service != NULL && strcmp(service->getMetaClass()->getClassName(),
++		    "AppleMobileFileIntegrity") == 0) {
++			IOLog("J7 AMFI IOServiceOpen pid=%d type=%u transport=0x%x rc=0x%x\n",
++			    proc_selfpid(), type, transport, transport == KERN_SUCCESS ? *result : transport);
++		}
++#endif
+ 	}
+ 	return transport;
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d3f26e9..9c6b2eb 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -99,6 +99,8 @@ static void sweet_fb_scale_init(void);
+ extern "C" uint32_t j7_fbcon_present(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t stride, uint32_t color);
+ #if DEVELOPMENT
++extern "C" volatile uint32_t *j7_fbcon_layer_base(uint64_t phys, uint32_t width,
++    uint32_t height, uint32_t stride);
+ extern "C" void j7_iomfb_count_method(uint32_t selector, uint32_t result);
+ #endif
+ #endif
+@@ -2441,6 +2443,78 @@ IOMobileFramebufferUserClient::registerJ7NotificationPort(mach_port_t port, UInt
+ 	return kIOReturnSuccess;
+ }
+ 
++#if DEVELOPMENT
++struct J7SwapRect {
++	int32_t x, y, width, height;
++};
++
++static void
++j7_blit_swap_layer(volatile uint32_t *framebuffer, uint32_t fbStride,
++    const uint32_t *record, uint32_t layer, uint64_t creator)
++{
++	const uint32_t id = record[1 + layer];
++	if (id == 0) {
++		return;
++	}
++	// 10B329 at 0x34f6c3e8 converts CGRect floats to signed words.
++	// The transport begins at client +0x10. The last argument is a mode word.
++	J7SwapRect src, dst;
++	memcpy(&src, record + 0x10 / 4 + 4 * layer, sizeof(src));
++	memcpy(&dst, record + 0x88 / 4 + 4 * layer, sizeof(dst));
++	const uint32_t mode = record[0xc8 / 4 + layer];
++	uint32_t format = 0, stride = 0, first = 0;
++	const char *status = "surface";
++	SweetSurface *surface = sweet_surface_copy(id);
++	if (surface != NULL) {
++		if (surface->legacyGlobal || (creator != 0 && surface->legacyCreator == creator)) {
++			format = surface->pixelFormat;
++			stride = surface->bytesPerRow;
++			status = "scanout";
++			if (framebuffer != NULL) {
++				status = "layout";
++				const uint64_t bytes = (uint64_t)stride * surface->height;
++				if (format == 0x42475241 && surface->planeCount == 0 &&
++				    surface->bytesPerElement == 4 && surface->elementWidth == 1 &&
++				    surface->elementHeight == 1 && ((stride | surface->offset) & 3) == 0 &&
++				    (uint64_t)surface->width * 4 <= stride && surface->offset <= surface->allocSize &&
++				    bytes <= surface->allocSize - surface->offset) {
++					status = "geometry";
++					const int64_t left = MAX(0, dst.x), top = MAX(0, dst.y);
++					const int64_t right = MIN(720, (int64_t)dst.x + dst.width);
++					const int64_t bottom = MIN(832, (int64_t)dst.y + dst.height);
++					if (mode <= 1 && src.width == dst.width && src.height == dst.height &&
++					    left < right && top < bottom && src.x >= 0 && src.y >= 0 &&
++					    (int64_t)src.x + src.width <= surface->width &&
++					    (int64_t)src.y + src.height <= surface->height) {
++						status = "mapping";
++						const uintptr_t base = surface->kernelAddress();
++						if (base != 0 && (base & 3) == 0) {
++							const auto *pixels = reinterpret_cast<const uint32_t *>(base + surface->offset);
++							const size_t sx = src.x + left - dst.x;
++							const size_t sy = src.y + top - dst.y;
++							first = pixels[sy * (stride / 4) + sx];
++							for (int64_t y = top; y < bottom; y++) {
++								const auto *in = pixels + (sy + y - top) * (stride / 4) + sx;
++								auto *out = framebuffer + y * (fbStride / 4) + left;
++								for (int64_t x = 0; x < right - left; x++) {
++									out[x] = in[x];
++								}
++							}
++							__asm__ volatile ("dsb sy" ::: "memory");
++							status = "copied";
++						}
++					}
++				}
++			}
++		}
++		surface->release();
++	}
++	IOLog("J7 layer %u id=%u src=%d,%d,%d,%d dst=%d,%d,%d,%d mode=%x fmt=%08x stride=%u first=%08x %s\n",
++	    layer, id, src.x, src.y, src.width, src.height, dst.x, dst.y, dst.width, dst.height,
++	    mode, format, stride, first, status);
++}
++#endif
++
+ IOReturn
+ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMethodArguments *args)
+ {
+@@ -2543,7 +2617,12 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 				uint32_t rows = 0;
+ 				IOLockLock(fFB->fLock);
+ 				const uint32_t color = setColor ? (packedColor | 0xff000000u) : fFB->fJ7Background;
+-				const bool redraw = !fFB->fJ7Painted || color != fFB->fJ7Background;
++				bool redraw = !fFB->fJ7Painted || color != fFB->fJ7Background;
++#if DEVELOPMENT
++				auto *framebuffer = j7_fbcon_layer_base(fFB->fPhys, fFB->fWidth,
++				    fFB->fHeight, fFB->fRowBytes);
++				redraw = redraw || framebuffer != NULL;
++#endif
+ 				if (redraw) {
+ 					rows = j7_fbcon_present(fFB->fPhys, fFB->fWidth, fFB->fHeight,
+ 					    fFB->fRowBytes, color);
+@@ -2552,6 +2631,15 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 						fFB->fJ7Painted = true;
+ 					}
+ 				}
++#if DEVELOPMENT
++				if (framebuffer != NULL) {
++					const uint64_t creator = sweet_surface_j7_creator();
++					for (uint32_t layer = 0; layer < 3; layer++) {
++						j7_blit_swap_layer(rows != 0 ? framebuffer : NULL, fFB->fRowBytes,
++						    record, layer, creator);
++					}
++				}
++#endif
+ 				IOLockUnlock(fFB->fLock);
+ 				IOLog("J7 IOMFB swap id=%u color=0x%08x scanout=%s rows=%u\n",
+ 				    record[0], color, rows ? "painted" : (redraw ? "unavailable" : "unchanged"), rows);
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index dfc7e50..f74ce39 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -238,6 +238,7 @@ sweet_surface_alloc(void)
+ 	bzero(s->state->getBytesNoCopy(), page_size);
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	s->legacyGlobal = false;
++	s->legacyCreator = 0;
+ #endif
+ 	return s;
+ }
+@@ -452,6 +453,88 @@ SweetSurfaceRef::free()
+ 	OSObject::free();
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++uint64_t
++sweet_surface_j7_creator()
++{
++	proc_t proc = (proc_t)get_bsdtask_info(current_task());
++	return proc != NULL ? proc_uniqueid(proc) : 0;
++}
++
++static bool
++j7_amfi_diagnostics_enabled()
++{
++	int iosInit = 0, armv7 = 0;
++	return PE_parse_boot_argn("j7iosinit", &iosInit, sizeof(iosInit)) && iosInit == 1 &&
++	       PE_parse_boot_argn("j7arm32", &armv7, sizeof(armv7)) && armv7 == 1;
++}
++
++class AppleMobileFileIntegrityDiagnosticClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrityDiagnosticClient);
++	task_t fTask;
++
++public:
++	bool initWithTask(task_t task, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE
++	{
++		if (type != 0 || task == NULL || task_get_64bit_data(task) || task_get_64bit_addr(task) ||
++		    !j7_amfi_diagnostics_enabled() || !IOUserClient::initWithTask(task, securityID, type)) {
++			return false;
++		}
++		fTask = task;
++		return true;
++	}
++
++	IOReturn clientClose() APPLE_KEXT_OVERRIDE
++	{
++		terminate();
++		return kIOReturnSuccess;
++	}
++
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *, OSObject *, void *) APPLE_KEXT_OVERRIDE
++	{
++		IOReturn result = kIOReturnUnsupported;
++		uint32_t token[8] = {};
++		if (current_task() != fTask) {
++			result = kIOReturnNotPermitted;
++		} else if (selector == 1) {
++			if (args->structureInput == NULL || args->structureInputDescriptor != NULL ||
++			    args->structureInputSize != sizeof(token) ||
++			    args->scalarInputCount != 0 || args->scalarOutputCount != 0) {
++				result = kIOReturnBadArgument;
++			} else {
++				// The token is user input. This service only traces the request.
++				memcpy(token, args->structureInput, sizeof(token));
++			}
++		}
++		const uint32_t capacity = args->structureOutputSize;
++		args->structureOutputSize = 0;
++		args->scalarOutputCount = 0;
++		IOLog("J7 AMFI call pid=%d selector=%u tokenPid=%u rc=0x%x reply=0 capacity=%u\n",
++		    proc_selfpid(), selector, token[5], result, capacity);
++		return result;
++	}
++};
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrityDiagnosticClient, IOUserClient);
++
++class AppleMobileFileIntegrity : public IOService {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrity);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE
++	{
++		if (!IOService::start(provider) ||
++		    !setProperty(kIOUserClientClassKey, "AppleMobileFileIntegrityDiagnosticClient")) {
++			return false;
++		}
++		setName("AppleMobileFileIntegrity");
++		registerService(kIOServiceSynchronous);
++		return true;
++	}
++};
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrity, IOService);
++#endif
++
+ class IOCoreSurfaceRoot : public IOService {
+ 	OSDeclareDefaultStructors(IOCoreSurfaceRoot);
+ 
+@@ -471,6 +554,25 @@ IOCoreSurfaceRoot::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
+ 	registerService();
+ 	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (j7_amfi_diagnostics_enabled()) {
++		auto *service = OSTypeAlloc(AppleMobileFileIntegrity);
++		IOReturn result = kIOReturnNoMemory;
++		if (service != NULL && service->init()) {
++			result = kIOReturnNoResources;
++			if (service->attach(this)) {
++				if (service->start(this)) {
++					result = kIOReturnSuccess;
++				} else {
++					service->detach(this);
++				}
++			}
++		}
++		IOLog("J7 AMFI register name=AppleMobileFileIntegrity class=AppleMobileFileIntegrity rc=0x%x\n",
++		    result);
++		OSSafeReleaseNULL(service);
++	}
++#endif
+ 	return true;
+ }
+ 
+@@ -848,6 +950,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args, bool legacy)
+ 	}
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	s->legacyGlobal = legacy && props->getObject("IOSurfaceIsGlobal") == kOSBooleanTrue;
++	s->legacyCreator = legacy ? sweet_surface_j7_creator() : 0;
+ #endif
+ 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+ 	ret = sweet_surface_layout(s, props);
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index d4d4733..fab16a1 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -35,6 +35,7 @@ public:
+ 	uint32_t cacheMode, planeCount, parentID;
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	bool legacyGlobal;
++	uint64_t legacyCreator;
+ #endif
+ 	struct sweet_surface_plane planes[SWEET_SURFACE_MAX_PLANES];
+ 
+@@ -52,6 +53,9 @@ public:
+ 
+ /* Retained surface for an id, or NULL. */
+ SweetSurface *sweet_surface_copy(uint32_t id);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++uint64_t sweet_surface_j7_creator();
++#endif
+ 
+ /*
+  * Publish physical memory (the panel framebuffer) as a surface. Returns a
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 442feae..56e1c43 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -766,6 +766,20 @@ j7_fbcon_present(uint64_t phys, uint32_t width, uint32_t height,
+ 	return limit;
+ }
+ 
++#if DEVELOPMENT
++volatile uint32_t *j7_fbcon_layer_base(uint64_t, uint32_t, uint32_t, uint32_t);
++
++volatile uint32_t *
++j7_fbcon_layer_base(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride)
++{
++	if (phys != j7_fbcon_phys || width != fbcon_width || height != fbcon_height ||
++	    stride != fbcon_stride || width != 720 || height != 1280 || fbcon_first_y != 832) {
++		return NULL;
++	}
++	return fbcon_base;
++}
++#endif
++
+ static void
+ j7_fbcon_reserve_log_rows(uint64_t phys, uint64_t length)
+ {

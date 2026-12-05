@@ -34,7 +34,29 @@ jobs:
           git -C dxb fetch -q --depth 1 https://github.com/blacktop/darwin-xnu-build "$DXB_SHA"
           git -C dxb checkout -q FETCH_HEAD
           cp donor/xnu/patches/*.patch donor/xnu/patches/*.sh dxb/patches/
-          cp patches/0900-j7xelte-armv7.patch dxb/patches/
+          cp patches/0900-j7xelte-armv7.patch \
+            patches/0910-j7-ios6-movable-control-ports.patch \
+            patches/0920-j7-ios6-fork-ping-exit-trace.patch \
+            patches/0930-j7-ios6-ram-root-overlay.patch \
+            patches/0940-j7-ios6-fatal-exit-trace.patch \
+            patches/0950-j7-ios6-legacy-mach-destination.patch \
+            patches/0960-j7-ios6-write-trace.patch \
+            patches/0970-j7-ios6-legacy-options-error.patch \
+            patches/0980-j7-ios6-backboard-throw-trace.patch \
+            patches/0990-j7-ios6-display-discovery.patch \
+            patches/1000-j7-ios6-legacy-trap-and-iokit.patch \
+            patches/1010-j7-ios6-backboardd-wait-detail.patch \
+            patches/1020-j7-ios6-stage3a-swap-background.patch \
+            patches/1030-j7-ios6-stage3a-rgb-and-paced-waits.patch \
+            patches/1040-j7-ios6-framebuffer-self-test.patch \
+            patches/1050-j7-ios6-iomfb-counts.patch \
+            patches/1060-j7-ios6-display-probe-trace.patch \
+            patches/1070-j7-ios6-display-gamma-audit.patch \
+            patches/1080-j7-ios6-iosurface-armv7.patch \
+            patches/1090-j7-ios6-iosurface-layers-amfi-trace.patch \
+            patches/1100-j7-ios6-amfi-keycheck-summary.patch \
+            patches/1110-j7-ios6-amfi-selector-diagnostics.patch \
+            patches/1120-j7-ios6-amfi-entitlements-from-signature.patch dxb/patches/
 
           python3 - dxb/build.sh <<'PY'
           import sys
@@ -79,7 +101,51 @@ jobs:
       - name: Verify patch and collect kernel
         run: |
           set -eu
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1120-j7-ios6-amfi-entitlements-from-signature.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1110-j7-ios6-amfi-selector-diagnostics.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1100-j7-ios6-amfi-keycheck-summary.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1090-j7-ios6-iosurface-layers-amfi-trace.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1080-j7-ios6-iosurface-armv7.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1070-j7-ios6-display-gamma-audit.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1060-j7-ios6-display-probe-trace.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1050-j7-ios6-iomfb-counts.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1040-j7-ios6-framebuffer-self-test.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1030-j7-ios6-stage3a-rgb-and-paced-waits.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1020-j7-ios6-stage3a-swap-background.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1010-j7-ios6-backboardd-wait-detail.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1000-j7-ios6-legacy-trap-and-iokit.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0990-j7-ios6-display-discovery.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0980-j7-ios6-backboard-throw-trace.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0970-j7-ios6-legacy-options-error.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0960-j7-ios6-write-trace.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0950-j7-ios6-legacy-mach-destination.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0940-j7-ios6-fatal-exit-trace.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0930-j7-ios6-ram-root-overlay.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0920-j7-ios6-fork-ping-exit-trace.patch"
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/0910-j7-ios6-movable-control-ports.patch"
           git -C dxb/xnu apply --reverse --check "$GITHUB_WORKSPACE/patches/0900-j7xelte-armv7.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0910-j7-ios6-movable-control-ports.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0920-j7-ios6-fork-ping-exit-trace.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0930-j7-ios6-ram-root-overlay.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0940-j7-ios6-fatal-exit-trace.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0950-j7-ios6-legacy-mach-destination.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0960-j7-ios6-write-trace.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0970-j7-ios6-legacy-options-error.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0980-j7-ios6-backboard-throw-trace.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/0990-j7-ios6-display-discovery.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1000-j7-ios6-legacy-trap-and-iokit.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1010-j7-ios6-backboardd-wait-detail.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1020-j7-ios6-stage3a-swap-background.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1030-j7-ios6-stage3a-rgb-and-paced-waits.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1040-j7-ios6-framebuffer-self-test.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1050-j7-ios6-iomfb-counts.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1060-j7-ios6-display-probe-trace.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1070-j7-ios6-display-gamma-audit.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1080-j7-ios6-iosurface-armv7.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1090-j7-ios6-iosurface-layers-amfi-trace.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1100-j7-ios6-amfi-keycheck-summary.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1110-j7-ios6-amfi-selector-diagnostics.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1120-j7-ios6-amfi-entitlements-from-signature.patch"
           kernel=dxb/fakeroot/System/Library/Kernels/kernel.development.a5xelte
           test -s "$kernel"
           mkdir -p out

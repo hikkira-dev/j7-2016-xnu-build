@@ -1,0 +1,182 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 1cd7528..fe456df 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -43,6 +43,7 @@
+ #include <kern/task.h>
+ #include <libkern/c++/OSBoolean.h>
+ #include <pexpert/pexpert.h>
++#include <sys/codesign.h>
+ #endif
+ 
+ enum {
+@@ -477,8 +478,114 @@ enum J7AMFIReason : uint32_t {
+ 	kJ7AMFIWrongOwner,
+ 	kJ7AMFIInvalidArguments,
+ 	kJ7AMFIWrongPID,
++	kJ7AMFIOk,
++	kJ7AMFIProcessNotFound,
++	kJ7AMFIStalePID,
++	kJ7AMFINoSignature,
++	kJ7AMFIBadSignature,
++	kJ7AMFINoEntitlements,
++	kJ7AMFITooLarge,
++	kJ7AMFIBadBlob,
+ };
+ 
++static const char j7_amfi_empty_plist[] =
++    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++    "<plist version=\"1.0\">\n<dict/>\n</plist>\n";
++
++static uint32_t
++j7_amfi_be32(const uint8_t *bytes)
++{
++	return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 | (uint32_t)bytes[2] << 8 | bytes[3];
++}
++
++static uint32_t
++j7_amfi_count_keys(const char *text, uint32_t length)
++{
++	static const char needle[] = "<key>";
++	const uint32_t needle_length = sizeof(needle) - 1;
++	uint32_t keys = 0;
++	for (uint32_t i = 0; i + needle_length <= length; i++) {
++		if (memcmp(text + i, needle, needle_length) == 0) {
++			keys++;
++			i += needle_length - 1;
++		}
++	}
++	return keys;
++}
++
++/*
++ * Return the XML entitlements of a process, the way AppleMobileFileIntegrity
++ * does: from the code signature the kernel registered for its main
++ * executable. cs_entitlements_blob_get() hands out the XML only while the
++ * signature is valid and its hash equals the entitlements hash in the code
++ * directory (special slot -5). A process without a signature or without that
++ * slot gets an empty dictionary, so a key query for it finds no value.
++ * The text is copied and NUL terminated. *size includes the terminator.
++ */
++static IOReturn
++j7_amfi_copy_entitlements(uint32_t pid, uint32_t pidversion, char *out, uint32_t capacity,
++    uint32_t *size, uint32_t *keys, J7AMFIReason *reason)
++{
++	const uint32_t empty_size = sizeof(j7_amfi_empty_plist);
++	*size = 0;
++	*keys = 0;
++	if (pid == 0 || pid > INT32_MAX) {
++		*reason = kJ7AMFIInvalidArguments;
++		return kIOReturnBadArgument;
++	}
++	proc_t process = proc_find(static_cast<int>(pid));
++	if (process == NULL) {
++		*reason = kJ7AMFIProcessNotFound;
++		return kIOReturnNotFound;
++	}
++	IOReturn result = kIOReturnSuccess;
++	const char *text = j7_amfi_empty_plist;
++	uint32_t length = empty_size - 1;
++	*reason = kJ7AMFINoSignature;
++	if (pidversion != 0 && static_cast<uint32_t>(proc_pidversion(process)) != pidversion) {
++		// The token names an earlier process that had this PID.
++		*reason = kJ7AMFIStalePID;
++		result = kIOReturnNotFound;
++	} else if (csproc_get_blob(process) != NULL) {
++		void *start = NULL;
++		size_t blob_length = 0;
++		*reason = kJ7AMFINoEntitlements;
++		if (cs_entitlements_blob_get(process, &start, &blob_length) != 0) {
++			*reason = kJ7AMFIBadSignature;
++			result = kIOReturnNotPermitted;
++		} else if (start != NULL) {
++			const uint8_t *blob = static_cast<const uint8_t *>(start);
++			if (blob_length <= 8 || j7_amfi_be32(blob) != 0xfade7171 ||
++			    j7_amfi_be32(blob + 4) != blob_length) {
++				*reason = kJ7AMFIBadBlob;
++				result = kIOReturnNotPermitted;
++			} else {
++				text = reinterpret_cast<const char *>(blob + 8);
++				length = static_cast<uint32_t>(blob_length - 8);
++				while (length != 0 && text[length - 1] == '\0') {
++					length--;
++				}
++				*reason = kJ7AMFIOk;
++			}
++		}
++	}
++	if (result == kIOReturnSuccess) {
++		if (length >= capacity) {
++			*reason = kJ7AMFITooLarge;
++			result = kIOReturnNoSpace;
++		} else {
++			memcpy(out, text, length);
++			out[length] = '\0';
++			*size = length + 1;
++			*keys = j7_amfi_count_keys(out, length);
++		}
++	}
++	proc_rele(process);
++	return result;
++}
++
+ class AppleMobileFileIntegrityDiagnosticClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(AppleMobileFileIntegrityDiagnosticClient);
+ 	task_t fTask;
+@@ -506,8 +613,9 @@ public:
+ 		IOReturn result = kIOReturnUnsupported;
+ 		J7AMFIReason reason = kJ7AMFIDiagnosticsOnly;
+ 		const int caller = proc_selfpid();
+-		uint32_t target = 0;
++		uint32_t target = 0, pidversion = 0, reply_size = 0, keys = 0;
+ 		const uint32_t capacity = args->structureOutputSize;
++		bool valid_request = false;
+ 		if (current_task() != fTask) {
+ 			result = kIOReturnNotPermitted;
+ 			reason = kJ7AMFIWrongOwner;
+@@ -519,28 +627,34 @@ public:
+ 			    args->structureInputSize == 0 && args->scalarInputCount == 1 &&
+ 			    args->scalarInput != NULL && args->scalarInput[0] <= INT32_MAX) {
+ 				target = static_cast<uint32_t>(args->scalarInput[0]);
+-				if (target != static_cast<uint32_t>(caller)) {
+-					result = kIOReturnNotPermitted;
+-					reason = kJ7AMFIWrongPID;
+-				}
++				valid_request = true;
+ 			} else if (selector == 1 && inlineOutput && noInputDescriptor &&
+ 			    args->structureInput != NULL && args->structureInputSize == 8 * sizeof(uint32_t) &&
+ 			    args->scalarInputCount == 0) {
+-				// Report the claimed token PID without using it for authorization.
++				// The token comes from the sender's Mach message trailer. Words 5 and 7
++				// are the PID and its version (0 means the sender did not fill it in).
+ 				const auto *token = static_cast<const uint8_t *>(args->structureInput);
+ 				memcpy(&target, token + 5 * sizeof(target), sizeof(target));
++				memcpy(&pidversion, token + 7 * sizeof(pidversion), sizeof(pidversion));
++				valid_request = true;
+ 			} else {
+ 				result = kIOReturnBadArgument;
+ 				reason = kJ7AMFIInvalidArguments;
+ 			}
+ 		}
+-		args->structureOutputSize = 0;
++		if (valid_request) {
++			result = j7_amfi_copy_entitlements(target, pidversion,
++			    static_cast<char *>(args->structureOutput), capacity, &reply_size, &keys, &reason);
++		}
++		args->structureOutputSize = reply_size;
+ 		args->scalarOutputCount = 0;
+ 		if (selector <= 1) {
+-			j7_amfi_method_record(selector, result, reason, NULL, 0, 0);
++			j7_amfi_method_record(selector, result, reason,
++			    (reply_size != 0 && keys != 0) ? static_cast<const char *>(args->structureOutput) : NULL,
++			    reply_size, keys);
+ 		}
+-		IOLog("J7 AMFI call pid=%d selector=%u target=%u rc=0x%x r=%u reply=0 cap=%u\n",
+-		    caller, selector, target, result, reason, capacity);
++		IOLog("J7 AMFI call pid=%d selector=%u target=%u pv=%u rc=0x%x r=%u reply=%u keys=%u cap=%u\n",
++		    caller, selector, target, pidversion, result, reason, reply_size, keys, capacity);
+ 		return result;
+ 	}
+ };

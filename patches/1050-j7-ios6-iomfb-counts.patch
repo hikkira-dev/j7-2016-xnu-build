@@ -1,0 +1,150 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 509ad346c0f5272368c2134cd04028e9f9b0eca9..05524d8482ce15cb4b523ba290e03b43eaed2e61 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1081,6 +1081,109 @@ bsd_init(void)
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ static thread_call_t j7_proc_snapshot_call;
+ extern void j7_task_snapshot_waits(task_t task, pid_t pid, unsigned int detail_time);
++void j7_iomfb_count_method(uint32_t selector, uint32_t result);
++
++static LCK_GRP_DECLARE(j7_iomfb_count_group, "j7 iomfb counts");
++static LCK_SPIN_DECLARE(j7_iomfb_count_lock, &j7_iomfb_count_group);
++
++static uint64_t j7_iomfb_process;
++static struct j7_iomfb_count {
++	uint32_t selector;
++	uint32_t calls;
++	uint32_t result;
++} j7_iomfb_counts[24];
++static unsigned int j7_iomfb_used;
++static bool j7_iomfb_table_full;
++
++void
++j7_iomfb_count_method(uint32_t selector, uint32_t result)
++{
++	char comm[sizeof(((struct proc *)0)->p_comm)];
++	proc_selfname(comm, sizeof(comm));
++	if (strcmp(comm, "backboardd") != 0) {
++		return;
++	}
++	const uint64_t identity = proc_uniqueid(current_proc());
++	lck_spin_lock(&j7_iomfb_count_lock);
++	if (identity != j7_iomfb_process) {
++		j7_iomfb_process = identity;
++		j7_iomfb_used = 0;
++		j7_iomfb_table_full = false;
++	}
++	unsigned int i = 0;
++	while (i < j7_iomfb_used && j7_iomfb_counts[i].selector < selector) {
++		i++;
++	}
++	if (i < j7_iomfb_used && j7_iomfb_counts[i].selector == selector) {
++		if (j7_iomfb_counts[i].calls < UINT32_MAX) {
++			j7_iomfb_counts[i].calls++;
++		}
++		j7_iomfb_counts[i].result = result;
++	} else if (j7_iomfb_used < sizeof(j7_iomfb_counts) / sizeof(j7_iomfb_counts[0])) {
++		memmove(&j7_iomfb_counts[i + 1], &j7_iomfb_counts[i],
++		    (j7_iomfb_used - i) * sizeof(j7_iomfb_counts[0]));
++		j7_iomfb_counts[i] = (struct j7_iomfb_count){ selector, 1, result };
++		j7_iomfb_used++;
++	} else {
++		j7_iomfb_table_full = true;
++	}
++	lck_spin_unlock(&j7_iomfb_count_lock);
++}
++
++static void
++j7_iomfb_snapshot_counts(proc_t p)
++{
++	struct j7_iomfb_count counts[sizeof(j7_iomfb_counts) / sizeof(j7_iomfb_counts[0])];
++	unsigned int used = 0;
++	bool table_full = false;
++	const uint64_t identity = proc_uniqueid(p);
++	lck_spin_lock(&j7_iomfb_count_lock);
++	if (identity == j7_iomfb_process) {
++		used = j7_iomfb_used;
++		table_full = j7_iomfb_table_full;
++		memcpy(counts, j7_iomfb_counts, used * sizeof(counts[0]));
++	}
++	lck_spin_unlock(&j7_iomfb_count_lock);
++
++	/* The framebuffer console is 45 columns wide in the test BOOT. */
++	char rows[2][46] = { "J7 FB", "J7 FB" };
++	unsigned int line = 0;
++	size_t pos = sizeof("J7 FB") - 1;
++	unsigned int i = 0;
++	for (; i < used; i++) {
++		char result[9], entry[30];
++		const uint32_t code = counts[i].result;
++		if ((code & 0xffffff00u) == 0xe0000200u) {
++			snprintf(result, sizeof(result), "e%02x", code & 0xffu);
++		} else {
++			snprintf(result, sizeof(result), "%x", code);
++		}
++		const size_t length = snprintf(entry, sizeof(entry), " %x:%u/%s",
++		    counts[i].selector, counts[i].calls, result);
++		/* Keep room on line two for the number of unprinted entries. */
++		if (line == 0 && pos + length >= sizeof(rows[0])) {
++			line = 1;
++			pos = sizeof("J7 FB") - 1;
++		}
++		if (line == 1 && pos + length >= sizeof(rows[1]) - 5) {
++			break;
++		}
++		memcpy(rows[line] + pos, entry, length + 1);
++		pos += length;
++	}
++	if (i < used || table_full) {
++		snprintf(rows[line] + pos, sizeof(rows[line]) - pos, " +%u%s",
++		    used - i, table_full ? "*" : "");
++	} else if (used == 0) {
++		strlcat(rows[0], " methods=0", sizeof(rows[0]));
++	}
++
++	for (unsigned int j = 0; j <= line; j++) {
++		delay_for_interval(45, NSEC_PER_MSEC);
++		printf("%s\n", rows[j]);
++	}
++	delay_for_interval(45, NSEC_PER_MSEC);
++}
+ 
+ static int
+ j7_proc_snapshot_row(proc_t p, void *arg)
+@@ -1105,6 +1208,9 @@ j7_proc_snapshot_row(proc_t p, void *arg)
+ 	const unsigned int sample = *(const unsigned int *)arg;
+ 	const unsigned int detail_time = strcmp(comm, "backboardd") == 0 &&
+ 	    (sample == 6 || sample == 12) ? sample * 10 : 0;
++	if (detail_time) {
++		j7_iomfb_snapshot_counts(p);
++	}
+ 	j7_task_snapshot_waits(proc_task(p), pid, detail_time);
+ 	return PROC_RETURNED;
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 89cbaf221b4cb559784a1d94d98b3ef80b73adb4..f12decfd5abc596b13631487258b62489b10428c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -98,6 +98,9 @@ static void sweet_fb_copy_init(void);
+ static void sweet_fb_scale_init(void);
+ extern "C" uint32_t j7_fbcon_present(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t stride, uint32_t color);
++#if DEVELOPMENT
++extern "C" void j7_iomfb_count_method(uint32_t selector, uint32_t result);
++#endif
+ #endif
+ 
+ enum {
+@@ -2554,6 +2557,11 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 		}
+ 	}
+ 
++#if DEVELOPMENT
++	if (legacy) {
++		j7_iomfb_count_method(selector, static_cast<uint32_t>(result));
++	}
++#endif
+ 	args->scalarOutputCount = result == kIOReturnSuccess ? output : 0;
+ 	args->structureOutputSize = 0;
+ 	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {

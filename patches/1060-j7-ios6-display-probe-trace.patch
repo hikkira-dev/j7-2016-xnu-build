@@ -1,0 +1,189 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index a98b91a..31c039d 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -823,6 +823,19 @@ unix_syscall(
+ 		    pid, (unsigned int)code, error, (unsigned int)uthread->uu_rval[0]);
+ 	}
+ 	if (is_saved_state32(state) && pid >= 1) {
++		if ((code == SYS_stat || code == SYS_stat64) &&
++		    strcmp(proc->p_comm, "j7-display-probe") == 0) {
++			int ios_init = 0;
++			if (PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++				static const char prefix[] = "/j7probe/";
++				char path[64];
++				size_t copied = 0;
++				if (copyinstr((user_addr_t)uthread->uu_arg[0], path, sizeof(path), &copied) == 0 &&
++				    copied > sizeof(prefix) && memcmp(path, prefix, sizeof(prefix) - 1) == 0) {
++					printf("J7 stat %s\n", path);
++				}
++			}
++		}
+ 		if (code == SYS___mac_syscall && j7_job_trace_enabled()) {
+ 			char policy[32];
+ 			size_t copied = 0;
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 05524d8..c2bcf85 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1185,6 +1185,127 @@ j7_iomfb_snapshot_counts(proc_t p)
+ 	delay_for_interval(45, NSEC_PER_MSEC);
+ }
+ 
++/* Reserve slots for the probe so unrelated traffic cannot hide its requests. */
++enum { J7_BB_PROBE_SLOTS = 8, J7_BB_MACH_SLOTS = 24 };
++static LCK_GRP_DECLARE(j7_backboard_mach_group, "j7 backboard mach");
++static LCK_SPIN_DECLARE(j7_backboard_mach_lock, &j7_backboard_mach_group);
++static uint64_t j7_backboard_identity;
++static struct j7_backboard_mach_count {
++	pid_t source;
++	mach_msg_id_t id;
++	uint32_t count;
++	char comm[32];
++} j7_backboard_mach_counts[J7_BB_MACH_SLOTS];
++static bool j7_backboard_mach_full;
++
++void j7_backboard_mach_post(pid_t destination, pid_t source, mach_msg_id_t id);
++
++void
++j7_backboard_mach_post(pid_t destination, pid_t source, mach_msg_id_t id)
++{
++	proc_t receiver = proc_find(destination);
++	if (receiver == PROC_NULL) {
++		return;
++	}
++	const bool backboard = !proc_is64bit_data(receiver) &&
++	    strcmp(receiver->p_comm, "backboardd") == 0;
++	const uint64_t identity = proc_uniqueid(receiver);
++	proc_rele(receiver);
++	if (!backboard) {
++		return;
++	}
++
++	char comm[32] = {0};
++	if (source > 0) {
++		proc_name(source, comm, sizeof(comm));
++	}
++	const bool probe = strcmp(comm, "j7-display-probe") == 0;
++	const unsigned int first = probe ? 0 : J7_BB_PROBE_SLOTS;
++	const unsigned int end = probe ? J7_BB_PROBE_SLOTS : J7_BB_MACH_SLOTS;
++
++	lck_spin_lock(&j7_backboard_mach_lock);
++	if (identity < j7_backboard_identity) {
++		lck_spin_unlock(&j7_backboard_mach_lock);
++		return;
++	}
++	if (j7_backboard_identity != identity) {
++		j7_backboard_identity = identity;
++		bzero(j7_backboard_mach_counts, sizeof(j7_backboard_mach_counts));
++		j7_backboard_mach_full = false;
++	}
++	unsigned int i;
++	for (i = first; i < end; i++) {
++		struct j7_backboard_mach_count *entry = &j7_backboard_mach_counts[i];
++		if (entry->count == 0) {
++			entry->source = source;
++			entry->id = id;
++			entry->count = 1;
++			strlcpy(entry->comm, comm[0] == '\0' ? "-" : comm, sizeof(entry->comm));
++			break;
++		}
++		if (entry->source == source && entry->id == id) {
++			if (entry->count < UINT32_MAX) {
++				entry->count++;
++			}
++			break;
++		}
++	}
++	j7_backboard_mach_full |= i == end;
++	lck_spin_unlock(&j7_backboard_mach_lock);
++}
++
++static void
++j7_backboard_mach_snapshot(proc_t p, unsigned int seconds)
++{
++	struct j7_backboard_mach_count counts[J7_BB_MACH_SLOTS];
++	unsigned int used = 0;
++	bool full = false;
++	const uint64_t identity = proc_uniqueid(p);
++	lck_spin_lock(&j7_backboard_mach_lock);
++	if (identity == j7_backboard_identity) {
++		for (unsigned int i = 0; i < J7_BB_MACH_SLOTS; i++) {
++			if (j7_backboard_mach_counts[i].count != 0) {
++				counts[used++] = j7_backboard_mach_counts[i];
++			}
++		}
++		full = j7_backboard_mach_full;
++	}
++	lck_spin_unlock(&j7_backboard_mach_lock);
++
++	char rows[2][88] = {0};
++	snprintf(rows[0], sizeof(rows[0]), "J7 BB IN %us", seconds);
++	strlcpy(rows[1], "J7 BB IN", sizeof(rows[1]));
++	unsigned int row = 0;
++	unsigned int i = 0;
++	for (; i < used; i++) {
++		const struct j7_backboard_mach_count *entry = &counts[i];
++		char token[64];
++		const int len = snprintf(token, sizeof(token), " %s[%d]/%#x=%u",
++		    entry->comm, entry->source, (unsigned int)entry->id, entry->count);
++		if (len < 0 || (size_t)len >= sizeof(token)) {
++			break;
++		}
++		if (strlen(rows[row]) + (size_t)len >= sizeof(rows[row]) - 7) {
++			if (row != 0 || strlen(rows[1]) + (size_t)len >= sizeof(rows[1]) - 7) {
++				break;
++			}
++			row++;
++		}
++		strlcat(rows[row], token, sizeof(rows[row]));
++	}
++	if (i < used || full) {
++		const size_t pos = strlen(rows[row]);
++		snprintf(rows[row] + pos, sizeof(rows[row]) - pos, " +%u%s", used - i, full ? "*" : "");
++	} else if (used == 0) {
++		strlcat(rows[0], " none", sizeof(rows[0]));
++	}
++	for (unsigned int j = 0; j <= row; j++) {
++		delay_for_interval(75, NSEC_PER_MSEC);
++		printf("%s\n", rows[j]);
++	}
++	delay_for_interval(75, NSEC_PER_MSEC);
++}
++
+ static int
+ j7_proc_snapshot_row(proc_t p, void *arg)
+ {
+@@ -1210,6 +1331,7 @@ j7_proc_snapshot_row(proc_t p, void *arg)
+ 	    (sample == 6 || sample == 12) ? sample * 10 : 0;
+ 	if (detail_time) {
+ 		j7_iomfb_snapshot_counts(p);
++		j7_backboard_mach_snapshot(p, detail_time);
+ 	}
+ 	j7_task_snapshot_waits(proc_task(p), pid, detail_time);
+ 	return PROC_RETURNED;
+diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
+index 65c12e7..d80d292 100644
+--- a/osfmk/ipc/ipc_mqueue.c
++++ b/osfmk/ipc/ipc_mqueue.c
+@@ -587,6 +587,10 @@ ipc_mqueue_release_msgcount(ipc_mqueue_t port_mq)
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++extern void j7_backboard_mach_post(pid_t destination, pid_t source, mach_msg_id_t id);
++#endif
++
+ /*
+  *	Routine:	ipc_mqueue_post
+  *	Purpose:
+@@ -807,6 +811,9 @@ out_unlock:
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	sender->j7_notify_posting = previous_posting;
+ 	if (trace_queue) {
++		if (!destroy_msg && trace.destination > 0) {
++			j7_backboard_mach_post(trace.destination, trace.source, trace.header.msgh_id);
++		}
+ 		j7_trace_ipc(destroy_msg ? "send dropped" : post, &trace,
+ 		    trace.header.msgh_size, destroy_msg ? MACH_SEND_INVALID_DEST : MACH_MSG_SUCCESS, depth, has_knote);
+ 		if (j7_notify_trace_pid(trace.destination) && j7_notify_trace_slot()) {
