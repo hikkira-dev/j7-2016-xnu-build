@@ -1,0 +1,18 @@
+diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
+index 20412c4..84e2078 100644
+--- a/bsd/kern/uipc_syscalls.c
++++ b/bsd/kern/uipc_syscalls.c
+@@ -1493,8 +1493,11 @@ j7_trace_write_payload(proc_t p, int fd, struct socket *so,
+ 	printf("J7 text %s[%d] fd=%d target=%s bytes=%zu/%lld %s\n",
+ 	    p->p_comm, proc_getpid(p), fd, stderr_write ? "stderr" : "syslog",
+ 	    count, (long long)uio_resid(uio), (char *)text);
+-	if (stderr_write && strcmp(p->p_comm, "backboardd") == 0 &&
+-	    strcmp((char *)text, "terminate called throwing an exception") == 0) {
++	static const char throwing[] = "terminate called throwing an exception";
++	if (stderr_write &&
++	    ((strcmp(p->p_comm, "backboardd") == 0 && strcmp((char *)text, throwing) == 0) ||
++	    (strcmp(p->p_comm, "SpringBoard") == 0 &&
++	    strncmp((char *)text, throwing, sizeof(throwing) - 1) == 0))) {
+ 		j7_trace_backboard_throw(p);
+ 	}
+ }
