@@ -1,0 +1,180 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 36b1263..e7a510b 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1082,6 +1082,8 @@ bsd_init(void)
+ static thread_call_t j7_proc_snapshot_call;
+ extern void j7_task_snapshot_waits(task_t task, pid_t pid, unsigned int detail_time);
+ void j7_iomfb_count_method(uint32_t selector, uint32_t result);
++void j7_iomfb_swap_note(const uint32_t surface[3], uint32_t layer_mask, uint32_t aux_mask,
++    uint32_t color, bool color_set, uint32_t rows, const char status[3]);
+ 
+ static LCK_GRP_DECLARE(j7_iomfb_count_group, "j7 iomfb counts");
+ static LCK_SPIN_DECLARE(j7_iomfb_count_lock, &j7_iomfb_count_group);
+@@ -1130,6 +1132,82 @@ j7_iomfb_count_method(uint32_t selector, uint32_t result)
+ 	lck_spin_unlock(&j7_iomfb_count_lock);
+ }
+ 
++static LCK_SPIN_DECLARE(j7_iomfb_swap_lock, &j7_iomfb_count_group);
++
++/* The last SwapEnd that backboardd itself submitted, and how many there were. */
++static struct j7_iomfb_swap_state {
++	uint64_t process;
++	uint32_t calls;
++	uint32_t first_age;
++	uint32_t last_age;
++	uint32_t surface[3];
++	uint32_t layer_mask;
++	uint32_t aux_mask;
++	uint32_t color;
++	uint32_t rows;
++	bool color_set;
++	char status[3];
++} j7_iomfb_swap;
++
++void
++j7_iomfb_swap_note(const uint32_t surface[3], uint32_t layer_mask, uint32_t aux_mask,
++    uint32_t color, bool color_set, uint32_t rows, const char status[3])
++{
++	char comm[sizeof(((struct proc *)0)->p_comm)];
++	proc_selfname(comm, sizeof(comm));
++	if (strcmp(comm, "backboardd") != 0) {
++		return;
++	}
++	proc_t self = current_proc();
++	uint64_t age_ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - self->p_stats->ps_start, &age_ns);
++	const uint32_t age = (uint32_t)(age_ns / NSEC_PER_SEC);
++	const uint64_t identity = proc_uniqueid(self);
++	lck_spin_lock(&j7_iomfb_swap_lock);
++	if (identity != j7_iomfb_swap.process) {
++		memset(&j7_iomfb_swap, 0, sizeof(j7_iomfb_swap));
++		j7_iomfb_swap.process = identity;
++		j7_iomfb_swap.first_age = age;
++	}
++	if (j7_iomfb_swap.calls < UINT32_MAX) {
++		j7_iomfb_swap.calls++;
++	}
++	j7_iomfb_swap.last_age = age;
++	memcpy(j7_iomfb_swap.surface, surface, sizeof(j7_iomfb_swap.surface));
++	j7_iomfb_swap.layer_mask = layer_mask;
++	j7_iomfb_swap.aux_mask = aux_mask;
++	j7_iomfb_swap.color = color;
++	j7_iomfb_swap.color_set = color_set;
++	j7_iomfb_swap.rows = rows;
++	memcpy(j7_iomfb_swap.status, status, sizeof(j7_iomfb_swap.status));
++	lck_spin_unlock(&j7_iomfb_swap_lock);
++}
++
++static void
++j7_iomfb_snapshot_swaps(proc_t p)
++{
++	struct j7_iomfb_swap_state swap;
++	const uint64_t identity = proc_uniqueid(p);
++	lck_spin_lock(&j7_iomfb_swap_lock);
++	swap = j7_iomfb_swap;
++	lck_spin_unlock(&j7_iomfb_swap_lock);
++
++	/* Two console rows: how many, when, and what the last one carried. */
++	delay_for_interval(45, NSEC_PER_MSEC);
++	if (swap.process != identity || swap.calls == 0) {
++		printf("J7 BBSW n=0\n");
++	} else {
++		printf("J7 BBSW n=%u age=%u-%us rows=%u\n", swap.calls,
++		    swap.first_age, swap.last_age, swap.rows);
++		delay_for_interval(45, NSEC_PER_MSEC);
++		printf("J7 BBSW s=%u,%u,%u m=%x/%x bg=%d:%08x %c%c%c\n",
++		    swap.surface[0], swap.surface[1], swap.surface[2],
++		    swap.layer_mask & 7, swap.aux_mask & 7, swap.color_set, swap.color,
++		    swap.status[0], swap.status[1], swap.status[2]);
++	}
++	delay_for_interval(45, NSEC_PER_MSEC);
++}
++
+ static void
+ j7_iomfb_snapshot_counts(proc_t p)
+ {
+@@ -1333,6 +1411,7 @@ j7_proc_snapshot_row(proc_t p, void *arg)
+ 	    (sample == 6 || sample == 12) ? sample * 10 : 0;
+ 	if (detail_time) {
+ 		j7_iomfb_snapshot_counts(p);
++		j7_iomfb_snapshot_swaps(p);
+ 		j7_backboard_mach_snapshot(p, detail_time);
+ 	}
+ 	j7_task_snapshot_waits(proc_task(p), pid, detail_time);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9c6b2eb..9c0e506 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -102,6 +102,8 @@ extern "C" uint32_t j7_fbcon_present(uint64_t phys, uint32_t width,
+ extern "C" volatile uint32_t *j7_fbcon_layer_base(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t stride);
+ extern "C" void j7_iomfb_count_method(uint32_t selector, uint32_t result);
++extern "C" void j7_iomfb_swap_note(const uint32_t surface[3], uint32_t layer_mask,
++    uint32_t aux_mask, uint32_t color, bool color_set, uint32_t rows, const char status[3]);
+ #endif
+ #endif
+ 
+@@ -2448,13 +2450,13 @@ struct J7SwapRect {
+ 	int32_t x, y, width, height;
+ };
+ 
+-static void
++static char
+ j7_blit_swap_layer(volatile uint32_t *framebuffer, uint32_t fbStride,
+     const uint32_t *record, uint32_t layer, uint64_t creator)
+ {
+ 	const uint32_t id = record[1 + layer];
+ 	if (id == 0) {
+-		return;
++		return '-';
+ 	}
+ 	// 10B329 at 0x34f6c3e8 converts CGRect floats to signed words.
+ 	// The transport begins at client +0x10. The last argument is a mode word.
+@@ -2512,6 +2514,18 @@ j7_blit_swap_layer(volatile uint32_t *framebuffer, uint32_t fbStride,
+ 	IOLog("J7 layer %u id=%u src=%d,%d,%d,%d dst=%d,%d,%d,%d mode=%x fmt=%08x stride=%u first=%08x %s\n",
+ 	    layer, id, src.x, src.y, src.width, src.height, dst.x, dst.y, dst.width, dst.height,
+ 	    mode, format, stride, first, status);
++	/* c=copied, m=mapping, g=geometry, l=layout, s=scanout, u=surface owned by another task, x=no such surface */
++	if (surface == NULL) {
++		return 'x';
++	}
++	switch (status[0]) {
++	case 'c': return 'c';
++	case 'm': return 'm';
++	case 'g': return 'g';
++	case 'l': return 'l';
++	case 's': return status[1] == 'c' ? 's' : 'u';
++	}
++	return '?';
+ }
+ #endif
+ 
+@@ -2615,6 +2629,9 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 			    record[0xc8 / 4], record[0xcc / 4], record[0xd0 / 4], setColor, packedColor);
+ 			if (legacy) {
+ 				uint32_t rows = 0;
++#if DEVELOPMENT
++				char layerStatus[3] = { '-', '-', '-' };
++#endif
+ 				IOLockLock(fFB->fLock);
+ 				const uint32_t color = setColor ? (packedColor | 0xff000000u) : fFB->fJ7Background;
+ 				bool redraw = !fFB->fJ7Painted || color != fFB->fJ7Background;
+@@ -2635,12 +2652,15 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 				if (framebuffer != NULL) {
+ 					const uint64_t creator = sweet_surface_j7_creator();
+ 					for (uint32_t layer = 0; layer < 3; layer++) {
+-						j7_blit_swap_layer(rows != 0 ? framebuffer : NULL, fFB->fRowBytes,
+-						    record, layer, creator);
++						layerStatus[layer] = j7_blit_swap_layer(rows != 0 ? framebuffer : NULL,
++						    fFB->fRowBytes, record, layer, creator);
+ 					}
+ 				}
+ #endif
+ 				IOLockUnlock(fFB->fLock);
++#if DEVELOPMENT
++				j7_iomfb_swap_note(&record[1], layerMask, layerAuxMask, color, setColor, rows, layerStatus);
++#endif
+ 				IOLog("J7 IOMFB swap id=%u color=0x%08x scanout=%s rows=%u\n",
+ 				    record[0], color, rows ? "painted" : (redraw ? "unavailable" : "unchanged"), rows);
+ 			}
