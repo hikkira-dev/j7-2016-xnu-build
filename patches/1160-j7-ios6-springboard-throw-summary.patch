@@ -1,0 +1,193 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index c5df2a7..a417bd3 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1082,6 +1082,7 @@ bsd_init(void)
+ static thread_call_t j7_proc_snapshot_call;
+ extern void j7_task_snapshot_waits(task_t task, pid_t pid, unsigned int detail_time);
+ extern void j7_pid2_open_snapshot(void);
++extern void j7_springboard_throw_snapshot(void);
+ void j7_iomfb_count_method(uint32_t selector, uint32_t result);
+ void j7_iomfb_swap_note(const uint32_t surface[3], uint32_t layer_mask, uint32_t aux_mask,
+     uint32_t color, bool color_set, uint32_t rows, const char status[3]);
+@@ -1562,6 +1563,7 @@ j7_proc_snapshot(__unused thread_call_param_t arg0, __unused thread_call_param_t
+ 		j7_amfi_snapshot(samples * 10);
+ 	}
+ 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, j7_proc_snapshot_row, &samples, NULL, NULL);
++	j7_springboard_throw_snapshot();
+ 	if (samples < 20) {
+ 		j7_proc_snapshot_schedule();
+ 	} else {
+diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
+index 84e2078..8912b36 100644
+--- a/bsd/kern/uipc_syscalls.c
++++ b/bsd/kern/uipc_syscalls.c
+@@ -1309,6 +1309,8 @@ j7_syslog_address(const struct sockaddr *address)
+ }
+ 
+ /* 10B329 libc++abi ARMv7 frames, relative to the shared cache base. */
++#define J7_CXA_TEXT_START 0x087f2ebcu
++#define J7_CXA_TEXT_END 0x088030d8u
+ #define J7_CXA_THROW_RETURN 0x087f4512u
+ #define J7_TERMINATE_RETURN_MIN 0x087f3110u
+ #define J7_TERMINATE_RETURN_MAX 0x087f3118u
+@@ -1319,13 +1321,12 @@ struct j7_exception_frame {
+ };
+ 
+ static __attribute__((noinline)) void
+-j7_trace_backboard_type(uint32_t fp, uint32_t throw_caller)
++j7_trace_backboard_type(uint32_t fp, char *name, size_t capacity)
+ {
+ 	uint32_t unwind;
+ 	uint32_t exception_class[2];
+ 	uint32_t typeinfo;
+ 	uint32_t type_name;
+-	char name[96];
+ 	size_t done = 0;
+ 
+ 	/* terminate's callee saved r4 at fp-12. __cxa_throw held &unwind_header in r4. */
+@@ -1336,8 +1337,8 @@ j7_trace_backboard_type(uint32_t fp, uint32_t throw_caller)
+ 	    copyin((user_addr_t)unwind - 0x30, &typeinfo, sizeof(typeinfo)) != 0 ||
+ 	    typeinfo == 0 || (typeinfo & 3) != 0 || typeinfo > UINT32_MAX - 8 ||
+ 	    copyin((user_addr_t)typeinfo + 4, &type_name, sizeof(type_name)) != 0 || type_name == 0 ||
+-	    copyinstr(type_name, name, sizeof(name), &done) != 0) {
+-		printf("J7 throw caller=%08x type=?\n", throw_caller);
++	    copyinstr(type_name, name, capacity, &done) != 0 || done <= 1) {
++		strlcpy(name, "?", capacity);
+ 		return;
+ 	}
+ 
+@@ -1347,7 +1348,40 @@ j7_trace_backboard_type(uint32_t fp, uint32_t throw_caller)
+ 			name[i] = '?';
+ 		}
+ 	}
+-	printf("J7 throw caller=%08x type=%s\n", throw_caller, name);
++}
++
++struct j7_springboard_exception {
++	int pid;
++	uint32_t cache_base;
++	uint32_t throw_caller;
++	uint32_t outer[3];
++	char type[96];
++};
++
++static LCK_GRP_DECLARE(j7_springboard_exception_group, "j7 springboard exception");
++static LCK_SPIN_DECLARE(j7_springboard_exception_lock, &j7_springboard_exception_group);
++static struct j7_springboard_exception j7_last_springboard_exception;
++
++static void
++j7_print_springboard_exception(const struct j7_springboard_exception *report)
++{
++	printf("J7 SBX p=%d caller=%08x type=%s base=%08x out=%08x,%08x,%08x\n",
++	    report->pid, report->throw_caller, report->type, report->cache_base,
++	    report->outer[0], report->outer[1], report->outer[2]);
++}
++
++void j7_springboard_throw_snapshot(void);
++
++void
++j7_springboard_throw_snapshot(void)
++{
++	struct j7_springboard_exception report;
++	lck_spin_lock(&j7_springboard_exception_lock);
++	report = j7_last_springboard_exception;
++	lck_spin_unlock(&j7_springboard_exception_lock);
++	if (report.pid != 0) {
++		j7_print_springboard_exception(&report);
++	}
+ }
+ 
+ static void
+@@ -1366,9 +1400,7 @@ j7_trace_backboard_throw(proc_t p)
+ 		vm_shared_region_deallocate(region);
+ 	}
+ 
+-	printf("J7 terminate %s[%d] tid=%llu pc=%08x lr=%08x fp=%08x cache=%#llx\n",
+-	    p->p_comm, proc_getpid(p), (unsigned long long)thread_tid(thread),
+-	    regs->pc, regs->lr, regs->r[7], (unsigned long long)cache_base);
++	const bool springboard = strcmp(p->p_comm, "SpringBoard") == 0;
+ 
+ 	/* Darwin ARMv7 frame records are two 32-bit words at r7. */
+ 	uint32_t fp = regs->r[7];
+@@ -1399,7 +1431,7 @@ j7_trace_backboard_throw(proc_t p)
+ 			if (offset >= J7_TERMINATE_RETURN_MIN && offset < J7_TERMINATE_RETURN_MAX &&
+ 			    (uint64_t)fp >= (uint64_t)regs->sp + 12) {
+ 				saved_r4_fp = fp;
+-			} else if (offset == J7_CXA_THROW_RETURN && saved_r4_fp != 0 && type_frame == 0) {
++			} else if (offset == J7_CXA_THROW_RETURN && throw_caller == 0) {
+ 				next_is_throw = true;
+ 			} else {
+ 				saved_r4_fp = 0;
+@@ -1413,15 +1445,45 @@ j7_trace_backboard_throw(proc_t p)
+ 		}
+ 		fp = frame.prev;
+ 	}
++	struct j7_springboard_exception report = {
++		.pid = proc_getpid(p),
++		.cache_base = (uint32_t)cache_base,
++		.throw_caller = throw_caller,
++		.type = "?",
++	};
++	if (type_frame != 0) {
++		j7_trace_backboard_type(type_frame, report.type, sizeof(report.type));
++	}
++	if (springboard) {
++		bool in_abi = false;
++		unsigned int outer_count = 0;
++		for (unsigned int i = 0; cache_base != 0 && i < count &&
++		    outer_count < sizeof(report.outer) / sizeof(report.outer[0]); i++) {
++			const uint32_t pc = frames[i] & ~1u;
++			const bool is_abi = pc >= cache_base + J7_CXA_TEXT_START &&
++			    pc < cache_base + J7_CXA_TEXT_END;
++			if (is_abi) {
++				in_abi = true;
++			} else if (in_abi && pc != 0) {
++				report.outer[outer_count++] = frames[i];
++			}
++		}
++		lck_spin_lock(&j7_springboard_exception_lock);
++		j7_last_springboard_exception = report;
++		lck_spin_unlock(&j7_springboard_exception_lock);
++		j7_print_springboard_exception(&report);
++	}
++
++	printf("J7 terminate %s[%d] tid=%llu pc=%08x lr=%08x fp=%08x cache=%#llx\n",
++	    p->p_comm, proc_getpid(p), (unsigned long long)thread_tid(thread),
++	    regs->pc, regs->lr, regs->r[7], (unsigned long long)cache_base);
+ 	printf("J7 terminate frames=%u\n", count);
+ 	for (unsigned int i = 0; i < count; i += 4) {
+ 		printf("J7 terminate bt[%u]=%08x %08x %08x %08x\n",
+ 		    i, frames[i], frames[i + 1], frames[i + 2], frames[i + 3]);
+ 	}
+-	if (type_frame != 0) {
+-		j7_trace_backboard_type(type_frame, throw_caller);
+-	} else {
+-		printf("J7 throw caller=? type=?\n");
++	if (!springboard) {
++		printf("J7 throw caller=%08x type=%s\n", throw_caller, report.type);
+ 	}
+ }
+ 
+@@ -1490,14 +1552,16 @@ j7_trace_write_payload(proc_t p, int fd, struct socket *so,
+ 		}
+ 	}
+ 	text[count] = '\0';
++	static const char throwing[] = "terminate called throwing an exception";
++	if (stderr_write && strcmp(p->p_comm, "SpringBoard") == 0 &&
++	    strncmp((char *)text, throwing, sizeof(throwing) - 1) == 0) {
++		j7_trace_backboard_throw(p);
++	}
+ 	printf("J7 text %s[%d] fd=%d target=%s bytes=%zu/%lld %s\n",
+ 	    p->p_comm, proc_getpid(p), fd, stderr_write ? "stderr" : "syslog",
+ 	    count, (long long)uio_resid(uio), (char *)text);
+-	static const char throwing[] = "terminate called throwing an exception";
+-	if (stderr_write &&
+-	    ((strcmp(p->p_comm, "backboardd") == 0 && strcmp((char *)text, throwing) == 0) ||
+-	    (strcmp(p->p_comm, "SpringBoard") == 0 &&
+-	    strncmp((char *)text, throwing, sizeof(throwing) - 1) == 0))) {
++	if (stderr_write && strcmp(p->p_comm, "backboardd") == 0 &&
++	    strcmp((char *)text, throwing) == 0) {
+ 		j7_trace_backboard_throw(p);
+ 	}
+ }
