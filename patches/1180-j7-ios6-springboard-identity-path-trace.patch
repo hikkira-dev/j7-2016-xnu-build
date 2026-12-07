@@ -1,0 +1,301 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 9a6473a..220cbb7 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -40,6 +40,7 @@
+ #include <sys/file.h>
+ #include <sys/file_internal.h>
+ #include <sys/mman.h>
++#include <sys/param.h>
+ #include <sys/stat.h>
+ #include <sys/vnode.h>
+ #include <os/atomic_private.h>
+@@ -567,12 +568,16 @@ j7_trace_launch_socket(proc_t proc, unsigned int code, uthread_t thread, int err
+ 	printf("J7 socket: pid=%d sc=%u fd=%d af=%d type=%d err=%d rc=%d path=%s\n",
+ 	    pid, code, fd, family, type, error, result, path);
+ }
+-enum { J7_SB_ARGS = 4, J7_SB_FILES = 4 };
++enum { J7_SB_ARGS = 4, J7_SB_FILES = 3, J7_SB_FILE_PRINT_LIMIT = 24 };
+ 
+ struct j7_springboard_file {
++	unsigned int seq;
+ 	unsigned int code;
+ 	int error;
+ 	int result;
++	int fd;
++	int path_error;
++	bool truncated;
+ 	char path[192];
+ };
+ 
+@@ -584,19 +589,31 @@ static struct j7_springboard_launch {
+ 	unsigned int captured;
+ 	bool truncated;
+ 	char argv[J7_SB_ARGS][96];
++	uid_t exec_ruid;
++	uid_t exec_euid;
++	uid_t file_ruid;
++	uid_t file_euid;
++	bool home_present;
++	bool home_truncated;
++	char home[96];
++	unsigned int path_calls;
+ 	unsigned int next_file;
+ 	unsigned int file_count;
+ 	struct j7_springboard_file files[J7_SB_FILES];
++	struct j7_springboard_file preferences;
++	struct j7_springboard_file bundle;
+ } j7_sb_launch;
+ 
+-void j7_springboard_argv(pid_t pid, int argc, const char *args, size_t length);
++void j7_springboard_argv(pid_t pid, uid_t ruid, uid_t euid, int argc,
++    const char *args, size_t length, const char *env, size_t env_length);
+ void j7_springboard_launch_snapshot(void);
+ 
+ static void
+ j7_springboard_print_file(pid_t pid, const struct j7_springboard_file *file)
+ {
+-	printf("J7 SBF p=%d sc=%u e=%d r=%d %s\n",
+-	    pid, file->code, file->error, file->result, file->path);
++	printf("J7 SBF p=%d #%u sc=%u e=%d r=%d fd=%d pe=%d cut=%u %s\n",
++	    pid, file->seq, file->code, file->error, file->result, file->fd,
++	    file->path_error, (unsigned int)file->truncated, file->path);
+ }
+ 
+ static void
+@@ -609,26 +626,63 @@ j7_springboard_print_argv(const struct j7_springboard_launch *state)
+ 	}
+ }
+ 
++static void
++j7_springboard_print_identity(const struct j7_springboard_launch *state)
++{
++	printf("J7 SBI p=%d exec=%u/%u file=%u/%u n=%u\n",
++	    state->pid, state->exec_ruid, state->exec_euid,
++	    state->file_ruid, state->file_euid, state->path_calls);
++	printf("J7 SBI p=%d HOME=%s cut=%u\n", state->pid,
++	    state->home_present ? state->home : "<unset>", (unsigned int)state->home_truncated);
++}
++
++static bool
++j7_springboard_copy_text(char *dst, size_t capacity, const char *src, size_t len)
++{
++	size_t bytes = MIN(len, capacity - 1);
++	for (size_t i = 0; i < bytes; i++) {
++		unsigned char c = (unsigned char)src[i];
++		dst[i] = c >= 32 && c < 127 ? (char)c : '?';
++	}
++	dst[bytes] = '\0';
++	return bytes < len;
++}
++
+ void
+-j7_springboard_argv(pid_t pid, int argc, const char *args, size_t length)
++j7_springboard_argv(pid_t pid, uid_t ruid, uid_t euid, int argc,
++    const char *args, size_t length, const char *env, size_t env_length)
+ {
+ 	if (!j7_job_trace_enabled()) {
+ 		return;
+ 	}
+ 
+-	struct j7_springboard_launch state = { .pid = pid, .argc = argc };
++	struct j7_springboard_launch state = {
++		.pid = pid, .argc = argc, .exec_ruid = ruid, .exec_euid = euid,
++		.file_ruid = (uid_t)-1, .file_euid = (uid_t)-1,
++	};
++	static const char home_key[] = "HOME=";
++	while (env_length != 0) {
++		size_t len = strnlen(env, env_length);
++		if (len == env_length) {
++			break;
++		}
++		if (len >= sizeof(home_key) - 1 && memcmp(env, home_key, sizeof(home_key) - 1) == 0) {
++			size_t prefix = sizeof(home_key) - 1;
++			state.home_present = true;
++			state.home_truncated = j7_springboard_copy_text(state.home, sizeof(state.home),
++			    env + prefix, len - prefix);
++			break;
++		}
++		env += len + 1;
++		env_length -= len + 1;
++	}
+ 	while (state.captured < J7_SB_ARGS && (int)state.captured < argc) {
+ 		size_t len = strnlen(args, length);
+ 		if (len == length) {
+ 			break;
+ 		}
+ 		char *dst = state.argv[state.captured++];
+-		size_t bytes = MIN(len, sizeof(state.argv[0]) - 1);
+-		for (size_t i = 0; i < bytes; i++) {
+-			unsigned char c = (unsigned char)args[i];
+-			dst[i] = c >= 32 && c < 127 ? (char)c : '?';
+-		}
+-		state.truncated |= bytes < len;
++		state.truncated |= j7_springboard_copy_text(dst, sizeof(state.argv[0]), args, len);
+ 		args += len + 1;
+ 		length -= len + 1;
+ 	}
+@@ -637,6 +691,7 @@ j7_springboard_argv(pid_t pid, int argc, const char *args, size_t length)
+ 	j7_sb_launch = state;
+ 	lck_spin_unlock(&j7_sb_launch_lock);
+ 	j7_springboard_print_argv(&state);
++	j7_springboard_print_identity(&state);
+ }
+ 
+ void
+@@ -649,58 +704,91 @@ j7_springboard_launch_snapshot(void)
+ 	if (state.pid == 0) {
+ 		return;
+ 	}
+-	j7_springboard_print_argv(&state);
+-	if (state.file_count == 0) {
+-		printf("J7 SBF p=%d no matching plist syscalls\n", state.pid);
+-	}
++	unsigned int first = state.path_calls - state.file_count;
+ 	for (unsigned int i = 0; i < state.file_count; i++) {
+ 		unsigned int slot = (state.next_file + J7_SB_FILES - state.file_count + i) % J7_SB_FILES;
+ 		j7_springboard_print_file(state.pid, &state.files[slot]);
+ 	}
++	if (state.preferences.seq != 0 && state.preferences.seq <= first) {
++		j7_springboard_print_file(state.pid, &state.preferences);
++	}
++	if (state.bundle.seq != 0 && state.bundle.seq <= first &&
++	    state.bundle.seq != state.preferences.seq) {
++		j7_springboard_print_file(state.pid, &state.bundle);
++	}
++	j7_springboard_print_identity(&state);
+ }
+ 
+ static __attribute__((noinline)) void
+-j7_springboard_plist(proc_t proc, unsigned int code, uthread_t thread, int error)
++j7_springboard_path(proc_t proc, unsigned int code, uthread_t thread, int error)
+ {
+-	if (!j7_is_open_syscall(code) && code != SYS_getattrlist && code != SYS_getattrlistat &&
+-	    code != SYS_stat && code != SYS_lstat && code != SYS_stat64 &&
+-	    code != SYS_lstat64 && code != SYS_access) {
++	const bool at = code == SYS_openat || code == SYS_openat_nocancel ||
++	    code == SYS_getattrlistat || code == SYS_faccessat || code == SYS_fstatat ||
++	    code == SYS_fstatat64 || code == SYS_readlinkat;
++	const bool fd_only = code == SYS_getdirentries || code == SYS_getdirentries64 ||
++	    code == SYS_getdirentriesattr || code == SYS_getattrlistbulk ||
++	    code == SYS_fstat || code == SYS_fstat64;
++	if (!at && !fd_only && !j7_is_open_syscall(code) &&
++	    code != SYS_getattrlist && code != SYS_stat && code != SYS_lstat &&
++	    code != SYS_stat64 && code != SYS_lstat64 && code != SYS_access &&
++	    code != SYS_readlink && code != SYS_pathconf && code != SYS_chdir) {
+ 		return;
+ 	}
+ 
+ 	struct j7_springboard_file file = {
+-		.code = code,
+-		.error = error,
+-		.result = error == 0 ? thread->uu_rval[0] : -1,
++		.code = code, .error = error, .result = error == 0 ? thread->uu_rval[0] : -1,
++		.fd = at || fd_only ? (int)thread->uu_arg[0] : -1,
+ 	};
+-	const bool relative_arg = code == SYS_openat || code == SYS_openat_nocancel ||
+-	    code == SYS_getattrlistat;
+-	size_t copied;
+-	if (copyinstr((user_addr_t)thread->uu_arg[relative_arg], file.path,
+-	    sizeof(file.path), &copied) != 0 || copied < sizeof(".plist") ||
+-	    strcmp(file.path + copied - sizeof(".plist"), ".plist") != 0) {
+-		return;
+-	}
+-
+-	static const char bundle[] = "/SpringBoard.app/";
+-	static const char preferences[] = "com.apple.springboard.plist";
+-	if (file.path[0] == '/' &&
+-	    !j7_job_contains(file.path, copied, bundle, sizeof(bundle) - 1) &&
+-	    !j7_job_contains(file.path, copied, preferences, sizeof(preferences) - 1)) {
+-		return;
++	char path[MAXPATHLEN];
++	if (fd_only) {
++		if (!j7_job_fd_path(proc, file.fd, path, sizeof(path))) {
++			file.path_error = ENOENT;
++		}
++	} else {
++		size_t copied;
++		file.path_error = copyinstr((user_addr_t)thread->uu_arg[at], path,
++		    sizeof(path), &copied);
++	}
++
++	bool prefs = false;
++	bool bundle = false;
++	if (file.path_error == 0) {
++		size_t len = strnlen(path, sizeof(path));
++		file.truncated = j7_springboard_copy_text(file.path, sizeof(file.path), path, len);
++		prefs = j7_job_contains(path, len, "/Preferences", sizeof("/Preferences") - 1) ||
++		    j7_job_contains(path, len, "com.apple.springboard", sizeof("com.apple.springboard") - 1) ||
++		    j7_job_contains(path, len, "com.apple.SpringBoard", sizeof("com.apple.SpringBoard") - 1);
++		bundle = j7_job_contains(path, len, "SpringBoard.app", sizeof("SpringBoard.app") - 1) ||
++		    j7_job_contains(path, len, "N81AP", sizeof("N81AP") - 1);
++	} else {
++		strlcpy(file.path, "<unavailable>", sizeof(file.path));
+ 	}
+ 
+ 	const pid_t pid = proc_pid(proc);
++	const kauth_cred_t cred = kauth_cred_get();
++	const uid_t ruid = kauth_cred_getruid(cred);
++	const uid_t euid = kauth_cred_getuid(cred);
+ 	lck_spin_lock(&j7_sb_launch_lock);
+ 	if (j7_sb_launch.pid == pid) {
++		j7_sb_launch.file_ruid = ruid;
++		j7_sb_launch.file_euid = euid;
++		file.seq = ++j7_sb_launch.path_calls;
+ 		j7_sb_launch.files[j7_sb_launch.next_file] = file;
+ 		j7_sb_launch.next_file = (j7_sb_launch.next_file + 1) % J7_SB_FILES;
+ 		if (j7_sb_launch.file_count < J7_SB_FILES) {
+ 			j7_sb_launch.file_count++;
+ 		}
++		if (prefs) {
++			j7_sb_launch.preferences = file;
++		}
++		if (bundle) {
++			j7_sb_launch.bundle = file;
++		}
+ 	}
+ 	lck_spin_unlock(&j7_sb_launch_lock);
+-	j7_springboard_print_file(pid, &file);
++	if (file.seq <= J7_SB_FILE_PRINT_LIMIT || prefs || bundle) {
++		j7_springboard_print_file(pid, &file);
++	}
+ }
+ 
+ static void
+@@ -711,7 +799,7 @@ j7_trace_job_syscall(proc_t proc, unsigned int code, uthread_t thread, int error
+ 		return;
+ 	}
+ 	if (strcmp(proc->p_comm, "SpringBoard") == 0) {
+-		j7_springboard_plist(proc, code, thread, error);
++		j7_springboard_path(proc, code, thread, error);
+ 	}
+ 	j7_trace_launch_socket(proc, code, thread, error);
+ 	if (proc_pid(proc) < 2) {
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 0782419..9a5e714 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -360,7 +360,8 @@ SYSCTL_INT(_security_mac, OID_AUTO, platform_exec_logging, CTLFLAG_RW, &platform
+ static os_log_t peLog = OS_LOG_DEFAULT;
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+-extern void j7_springboard_argv(pid_t pid, int argc, const char *args, size_t length);
++extern void j7_springboard_argv(pid_t pid, uid_t ruid, uid_t euid, int argc,
++    const char *args, size_t length, const char *env, size_t env_length);
+ 
+ struct j7_exec_trace {
+ 	pid_t pid;
+@@ -1465,8 +1466,11 @@ grade:
+ 	if (imgp->ip_j7_exec_trace != NULL &&
+ 	    strcmp(imgp->ip_j7_exec_trace->path,
+ 	    "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) {
+-		j7_springboard_argv(proc_pid(p), imgp->ip_argc, imgp->ip_startargv,
+-		    (size_t)(imgp->ip_endargv - imgp->ip_startargv));
++		kauth_cred_t cred = vfs_context_ucred(imgp->ip_vfs_context);
++		j7_springboard_argv(proc_pid(p), kauth_cred_getruid(cred),
++		    kauth_cred_getuid(cred), imgp->ip_argc, imgp->ip_startargv,
++		    (size_t)(imgp->ip_endargv - imgp->ip_startargv),
++		    imgp->ip_endargv, (size_t)(imgp->ip_endenvv - imgp->ip_endargv));
+ 	}
+ #endif
+ 	AUDIT_ARG(argv, imgp->ip_startargv, imgp->ip_argc,
