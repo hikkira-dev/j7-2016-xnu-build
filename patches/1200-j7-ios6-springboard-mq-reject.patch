@@ -1,0 +1,106 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 20f4327..1c7bfa9 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1084,6 +1084,7 @@ extern void j7_task_snapshot_waits(task_t task, pid_t pid, unsigned int detail_t
+ extern void j7_pid2_open_snapshot(void);
+ extern void j7_springboard_throw_snapshot(void);
+ extern void j7_springboard_launch_snapshot(void);
++extern void j7_springboard_mq_snapshot(void);
+ void j7_iomfb_count_method(uint32_t selector, uint32_t result);
+ void j7_iomfb_swap_note(const uint32_t surface[3], uint32_t layer_mask, uint32_t aux_mask,
+     uint32_t color, bool color_set, uint32_t rows, const char status[3]);
+@@ -1565,6 +1566,7 @@ j7_proc_snapshot(__unused thread_call_param_t arg0, __unused thread_call_param_t
+ 	}
+ 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, j7_proc_snapshot_row, &samples, NULL, NULL);
+ 	j7_springboard_launch_snapshot();
++	j7_springboard_mq_snapshot();
+ 	j7_springboard_throw_snapshot();
+ 	if (samples < 20) {
+ 		j7_proc_snapshot_schedule();
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 2167784..d161885 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -2851,6 +2851,56 @@ ipc_kmsg_option_check(
+ }
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++struct j7_springboard_mq_rejection {
++	int pid;
++	int receiver_pid;
++	int receiver_64;
++	unsigned int kotype;
++	const char *port_state;
++};
++
++static LCK_GRP_DECLARE(j7_springboard_mq_group, "j7 springboard mq");
++static LCK_SPIN_DECLARE(j7_springboard_mq_lock, &j7_springboard_mq_group);
++static struct j7_springboard_mq_rejection j7_last_springboard_mq_rejection;
++
++static void
++j7_print_springboard_mq_rejection(const struct j7_springboard_mq_rejection *report)
++{
++	printf("J7 SBMQ p=%d rc=%x state=%s dst=%d a64=%d kt=%u\n",
++	    report->pid, (unsigned int)MACH_SEND_INVALID_OPTIONS, report->port_state,
++	    report->receiver_pid, report->receiver_64, report->kotype);
++}
++
++static __attribute__((noinline)) void
++j7_record_springboard_mq_rejection(struct j7_springboard_mq_rejection *report)
++{
++	task_t sender = current_task();
++	struct proc *proc = get_bsdtask_info(sender);
++	if (proc == NULL || strcmp(proc_name_address(proc), "SpringBoard") != 0) {
++		return;
++	}
++
++	report->pid = task_pid(sender);
++	lck_spin_lock(&j7_springboard_mq_lock);
++	j7_last_springboard_mq_rejection = *report;
++	lck_spin_unlock(&j7_springboard_mq_lock);
++	j7_print_springboard_mq_rejection(report);
++}
++
++void j7_springboard_mq_snapshot(void);
++
++void
++j7_springboard_mq_snapshot(void)
++{
++	struct j7_springboard_mq_rejection report;
++	lck_spin_lock(&j7_springboard_mq_lock);
++	report = j7_last_springboard_mq_rejection;
++	lck_spin_unlock(&j7_springboard_mq_lock);
++	if (report.pid != 0) {
++		j7_print_springboard_mq_rejection(&report);
++	}
++}
++
+ task_t
+ j7_ipc_receiver_locked(ipc_port_t port)
+ {
+@@ -2982,12 +3032,24 @@ retry:
+ 		task_t receiver = j7_ipc_receiver_locked(port);
+ 		if (receiver == TASK_NULL || task_pid(receiver) <= 0 ||
+ 		    task_has_64Bit_addr(receiver)) {
++			const bool trace = hdr->msgh_id == 0x10000000;
++			struct j7_springboard_mq_rejection report;
++			if (trace) {
++				report.receiver_pid = receiver == TASK_NULL ? -1 : task_pid(receiver);
++				report.receiver_64 = receiver == TASK_NULL ? -1 : (int)task_has_64Bit_addr(receiver);
++				report.kotype = ip_is_kobject(port) ? ip_kotype(port) : IKOT_NONE;
++				report.port_state = ip_in_a_space(port) ? "space" :
++				    ip_in_transit(port) ? "transit" : "limbo";
++			}
+ 			ip_mq_unlock(port);
+ #if IMPORTANCE_INHERITANCE
+ 			if (did_importance) {
+ 				ipc_importance_clean(kmsg);
+ 			}
+ #endif
++			if (trace) {
++				j7_record_springboard_mq_rejection(&report);
++			}
+ 			return MACH_SEND_INVALID_OPTIONS;
+ 		}
+ 	}
