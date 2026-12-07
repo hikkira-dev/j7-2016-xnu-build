@@ -1,0 +1,29 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 9a5e714..38d018b 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5663,6 +5663,15 @@ exec_copyout_strings(struct image_params *imgp, user_addr_t *stackp)
+ {
+ 	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
+ 	int     ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
++	char *apple_exec_path = imgp->ip_strings;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	int ios_init = 0;
++	if (ptr_size == 4 && imgp->ip_origcputype == CPU_TYPE_ARM &&
++	    PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++		/* iOS 6 dyld reads apple[0] as a path, before key=value entries. */
++		apple_exec_path += sizeof(EXECUTABLE_KEY) - 1;
++	}
++#endif
+ 	int     ptr_area_size;
+ 	void *ptr_buffer_start, *ptr_buffer;
+ 	size_t string_size;
+@@ -5699,7 +5708,7 @@ exec_copyout_strings(struct image_params *imgp, user_addr_t *stackp)
+ 			.null_term = TRUE
+ 		},
+ 		{
+-			.start_string = imgp->ip_strings,
++			.start_string = apple_exec_path,
+ 			.count = 1,
+ #if CONFIG_DTRACE
+ 			.dtrace_cookie = NULL,

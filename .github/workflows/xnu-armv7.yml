@@ -62,7 +62,8 @@ jobs:
             patches/1150-j7-ios6-springboard-throw-trace.patch \
             patches/1160-j7-ios6-springboard-throw-summary.patch \
             patches/1170-j7-ios6-springboard-launch-trace.patch \
-            patches/1180-j7-ios6-springboard-identity-path-trace.patch dxb/patches/
+            patches/1180-j7-ios6-springboard-identity-path-trace.patch \
+            patches/1190-j7-ios6-apple-exec-path.patch dxb/patches/
 
           python3 - dxb/build.sh <<'PY'
           import sys
@@ -107,6 +108,7 @@ jobs:
       - name: Verify patch and collect kernel
         run: |
           set -eu
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1190-j7-ios6-apple-exec-path.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1180-j7-ios6-springboard-identity-path-trace.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1170-j7-ios6-springboard-launch-trace.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1160-j7-ios6-springboard-throw-summary.patch"
@@ -164,6 +166,7 @@ jobs:
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1160-j7-ios6-springboard-throw-summary.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1170-j7-ios6-springboard-launch-trace.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1180-j7-ios6-springboard-identity-path-trace.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1190-j7-ios6-apple-exec-path.patch"
           kernel=dxb/fakeroot/System/Library/Kernels/kernel.development.a5xelte
           test -s "$kernel"
           mkdir -p out
