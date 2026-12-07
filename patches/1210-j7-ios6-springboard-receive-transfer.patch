@@ -1,0 +1,219 @@
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index d161885..cc691b9 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -96,6 +96,7 @@
+ #include <kern/mach_filter.h>
+ 
+ #include <pthread/priority_private.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <machine/limits.h>
+ 
+@@ -2851,7 +2852,21 @@ ipc_kmsg_option_check(
+ }
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++/* The identities below are only compared, never dereferenced or logged. */
++struct j7_receive_transfer {
++	uintptr_t right;
++	uintptr_t carrier;
++	uintptr_t message;
++	mach_msg_id_t id;
++	int sender;
++	int carrier_receiver;
++	int copyout_pid;
++};
++
++#define J7_TRANSFER_COUNT 64u
++
+ struct j7_springboard_mq_rejection {
++	struct j7_receive_transfer transfer;
+ 	int pid;
+ 	int receiver_pid;
+ 	int receiver_64;
+@@ -2862,6 +2877,59 @@ struct j7_springboard_mq_rejection {
+ static LCK_GRP_DECLARE(j7_springboard_mq_group, "j7 springboard mq");
+ static LCK_SPIN_DECLARE(j7_springboard_mq_lock, &j7_springboard_mq_group);
+ static struct j7_springboard_mq_rejection j7_last_springboard_mq_rejection;
++static struct j7_receive_transfer j7_transfers[J7_TRANSFER_COUNT];
++static unsigned int j7_transfer_next;
++
++static __attribute__((noinline)) void
++j7_record_receive_transfer(ipc_port_t right, ipc_port_t carrier, ipc_kmsg_t kmsg)
++{
++	int ios_init = 0;
++	task_t sender = current_task();
++	if (task_has_64Bit_addr(sender) || task_pid(sender) <= 0 ||
++	    !PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) || ios_init != 1) {
++		return;
++	}
++
++	struct j7_receive_transfer event = {
++		.right = (uintptr_t)right,
++		.carrier = (uintptr_t)carrier,
++		.message = (uintptr_t)kmsg,
++		.id = ikm_header(kmsg)->msgh_id,
++		.sender = task_pid(sender),
++		.carrier_receiver = -1,
++		.copyout_pid = -1,
++	};
++
++	/* The descriptor copyin holds a message reference to the carrier port. */
++	ip_mq_lock(carrier);
++	task_t receiver = j7_ipc_receiver_locked(carrier);
++	if (receiver != TASK_NULL) {
++		event.carrier_receiver = task_pid(receiver);
++	}
++	ip_mq_unlock(carrier);
++
++	lck_spin_lock(&j7_springboard_mq_lock);
++	j7_transfers[j7_transfer_next] = event;
++	j7_transfer_next = (j7_transfer_next + 1) % J7_TRANSFER_COUNT;
++	lck_spin_unlock(&j7_springboard_mq_lock);
++}
++
++static __attribute__((noinline)) void
++j7_record_receive_copyout(uintptr_t right, uintptr_t message, int pid)
++{
++	lck_spin_lock(&j7_springboard_mq_lock);
++	for (unsigned int i = 0; i < J7_TRANSFER_COUNT; i++) {
++		struct j7_receive_transfer *event = &j7_transfers[i];
++		if (event->right == right && event->message == message) {
++			event->copyout_pid = pid;
++		}
++	}
++	struct j7_receive_transfer *last = &j7_last_springboard_mq_rejection.transfer;
++	if (last->right == right && last->message == message) {
++		last->copyout_pid = pid;
++	}
++	lck_spin_unlock(&j7_springboard_mq_lock);
++}
+ 
+ static void
+ j7_print_springboard_mq_rejection(const struct j7_springboard_mq_rejection *report)
+@@ -2869,10 +2937,16 @@ j7_print_springboard_mq_rejection(const struct j7_springboard_mq_rejection *repo
+ 	printf("J7 SBMQ p=%d rc=%x state=%s dst=%d a64=%d kt=%u\n",
+ 	    report->pid, (unsigned int)MACH_SEND_INVALID_OPTIONS, report->port_state,
+ 	    report->receiver_pid, report->receiver_64, report->kotype);
++	if (report->transfer.message != 0) {
++		printf("J7 SBMOVE p=%d id=%x from=%d queue=%d out=%d\n",
++		    report->pid, (unsigned int)report->transfer.id, report->transfer.sender,
++		    report->transfer.carrier_receiver, report->transfer.copyout_pid);
++	}
+ }
+ 
+ static __attribute__((noinline)) void
+-j7_record_springboard_mq_rejection(struct j7_springboard_mq_rejection *report)
++j7_record_springboard_mq_rejection(struct j7_springboard_mq_rejection *report,
++    uintptr_t right, uintptr_t carrier)
+ {
+ 	task_t sender = current_task();
+ 	struct proc *proc = get_bsdtask_info(sender);
+@@ -2882,6 +2956,16 @@ j7_record_springboard_mq_rejection(struct j7_springboard_mq_rejection *report)
+ 
+ 	report->pid = task_pid(sender);
+ 	lck_spin_lock(&j7_springboard_mq_lock);
++	if (carrier != 0) {
++		for (unsigned int i = 1; i <= J7_TRANSFER_COUNT; i++) {
++			const unsigned int slot = (j7_transfer_next + J7_TRANSFER_COUNT - i) % J7_TRANSFER_COUNT;
++			const struct j7_receive_transfer *event = &j7_transfers[slot];
++			if (event->right == right && event->carrier == carrier) {
++				report->transfer = *event;
++				break;
++			}
++		}
++	}
+ 	j7_last_springboard_mq_rejection = *report;
+ 	lck_spin_unlock(&j7_springboard_mq_lock);
+ 	j7_print_springboard_mq_rejection(report);
+@@ -3033,13 +3117,15 @@ retry:
+ 		if (receiver == TASK_NULL || task_pid(receiver) <= 0 ||
+ 		    task_has_64Bit_addr(receiver)) {
+ 			const bool trace = hdr->msgh_id == 0x10000000;
+-			struct j7_springboard_mq_rejection report;
++			struct j7_springboard_mq_rejection report = {0};
++			uintptr_t carrier = 0;
+ 			if (trace) {
+ 				report.receiver_pid = receiver == TASK_NULL ? -1 : task_pid(receiver);
+ 				report.receiver_64 = receiver == TASK_NULL ? -1 : (int)task_has_64Bit_addr(receiver);
+ 				report.kotype = ip_is_kobject(port) ? ip_kotype(port) : IKOT_NONE;
+ 				report.port_state = ip_in_a_space(port) ? "space" :
+ 				    ip_in_transit(port) ? "transit" : "limbo";
++				carrier = (uintptr_t)ip_get_destination(port);
+ 			}
+ 			ip_mq_unlock(port);
+ #if IMPORTANCE_INHERITANCE
+@@ -3048,7 +3134,7 @@ retry:
+ 			}
+ #endif
+ 			if (trace) {
+-				j7_record_springboard_mq_rejection(&report);
++				j7_record_springboard_mq_rejection(&report, (uintptr_t)port, carrier);
+ 			}
+ 			return MACH_SEND_INVALID_OPTIONS;
+ 		}
+@@ -4475,10 +4561,16 @@ ipc_kmsg_copyin_port_descriptor(
+ 			return NULL;
+ 		}
+ 
+-		if ((result_disp == MACH_MSG_TYPE_PORT_RECEIVE) &&
+-		    ipc_port_check_circularity(ip_object_to_port(object),
+-		    ip_object_to_port(dest))) {
+-			ikm_header(kmsg)->msgh_bits |= MACH_MSGH_BITS_CIRCULAR;
++		if (result_disp == MACH_MSG_TYPE_PORT_RECEIVE) {
++			ipc_port_t right = ip_object_to_port(object);
++			ipc_port_t carrier = ip_object_to_port(dest);
++			if (ipc_port_check_circularity(right, carrier)) {
++				ikm_header(kmsg)->msgh_bits |= MACH_MSGH_BITS_CIRCULAR;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++			} else {
++				j7_record_receive_transfer(right, carrier, kmsg);
++#endif
++			}
+ 		}
+ 		dsc->name = ip_object_to_port(object);
+ 	} else {
+@@ -5997,7 +6089,8 @@ ipc_kmsg_copyout_port_descriptor(
+ 	mach_msg_descriptor_t   *dsc,
+ 	mach_msg_descriptor_t   *dest_dsc,
+ 	ipc_space_t             space,
+-	kern_return_t           *mr)
++	kern_return_t           *mr,
++	__unused ipc_kmsg_t     kmsg)
+ {
+ 	mach_msg_user_port_descriptor_t *user_dsc;
+ 	mach_port_t             port;
+@@ -6007,8 +6100,22 @@ ipc_kmsg_copyout_port_descriptor(
+ 	/* Copyout port right carried in the message */
+ 	port = dsc->port.name;
+ 	disp = dsc->port.disposition;
+-	*mr |= ipc_kmsg_copyout_object(space,
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	const uintptr_t right = IP_VALID(port) ? (uintptr_t)port : 0;
++#endif
++	const mach_msg_return_t result = ipc_kmsg_copyout_object(space,
+ 	    ip_to_object(port), disp, NULL, NULL, &name);
++	*mr |= result;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (disp == MACH_MSG_TYPE_PORT_RECEIVE && right != 0 &&
++	    result == MACH_MSG_SUCCESS && MACH_PORT_VALID(name) &&
++	    space == current_space() && !task_has_64Bit_addr(current_task())) {
++		int ios_init = 0;
++		if (PE_parse_boot_argn("j7iosinit", &ios_init, sizeof(ios_init)) && ios_init == 1) {
++			j7_record_receive_copyout(right, (uintptr_t)kmsg, task_pid(current_task()));
++		}
++	}
++#endif
+ 
+ 	// point to the start of this port descriptor
+ 	user_dsc = ((mach_msg_user_port_descriptor_t *)dest_dsc - 1);
+@@ -6385,7 +6492,7 @@ ipc_kmsg_copyout_body(
+ 		switch (kern_dsc[i].type.type) {
+ 		case MACH_MSG_PORT_DESCRIPTOR:
+ 			user_dsc = ipc_kmsg_copyout_port_descriptor(&kern_dsc[i],
+-			    user_dsc, space, &mr);
++			    user_dsc, space, &mr, kmsg);
+ 			break;
+ 		case MACH_MSG_OOL_VOLATILE_DESCRIPTOR:
+ 		case MACH_MSG_OOL_DESCRIPTOR:
