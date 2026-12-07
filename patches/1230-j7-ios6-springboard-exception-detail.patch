@@ -1,0 +1,196 @@
+diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
+index 8912b36..8c44062 100644
+--- a/bsd/kern/uipc_syscalls.c
++++ b/bsd/kern/uipc_syscalls.c
+@@ -1350,12 +1350,140 @@ j7_trace_backboard_type(uint32_t fp, char *name, size_t capacity)
+ 	}
+ }
+ 
++static void
++j7_copy_cfstring(uint32_t cfstr, char *out, size_t capacity)
++{
++	if (capacity == 0) {
++		return;
++	}
++	strlcpy(out, "?", capacity);
++	if (cfstr == 0 || (cfstr & 3) != 0 || cfstr > UINT32_MAX - 24) {
++		return;
++	}
++
++	uint32_t hdr[4] = {0};
++	if (copyin((user_addr_t)cfstr, hdr, sizeof(hdr)) != 0) {
++		return;
++	}
++
++	const uint8_t info = (uint8_t)(hdr[1] & 0xffu);
++	const bool is_unicode = (info & 0x10u) != 0;
++	const bool not_inline = (info & 0x60u) != 0;
++	const bool has_len_byte = (info & 0x04u) != 0;
++	const bool has_null = (info & 0x08u) != 0;
++
++	uint32_t data_addr = 0;
++	uint32_t len = 0;
++	if (not_inline) {
++		const uint32_t base = hdr[2];
++		if (base == 0 || base > UINT32_MAX - 2) {
++			return;
++		}
++		if (has_len_byte) {
++			uint8_t lb = 0;
++			if (copyin((user_addr_t)base, &lb, sizeof(lb)) != 0) {
++				return;
++			}
++			len = lb;
++			data_addr = base + 1u;
++		} else {
++			data_addr = base;
++			len = hdr[3];
++		}
++	} else if ((info & 0x05u) == 0x04u) {
++		uint8_t lb = 0;
++		if (copyin((user_addr_t)cfstr + 8u, &lb, sizeof(lb)) != 0) {
++			return;
++		}
++		len = lb;
++		data_addr = cfstr + 9u;
++	} else {
++		len = hdr[2];
++		data_addr = cfstr + 12u + (has_len_byte ? 1u : 0u);
++	}
++
++	if (data_addr == 0) {
++		return;
++	}
++	if (len == 0) {
++		out[0] = '\0';
++		return;
++	}
++
++	const size_t max_chars = capacity - 1;
++	size_t n = (size_t)len < max_chars ? (size_t)len : max_chars;
++	if (!is_unicode) {
++		if (data_addr > UINT32_MAX - n ||
++		    copyin((user_addr_t)data_addr, out, n) != 0) {
++			strlcpy(out, "?", capacity);
++			return;
++		}
++		out[n] = '\0';
++		for (size_t i = 0; i < n; i++) {
++			unsigned char ch = (unsigned char)out[i];
++			if (ch == '\0' && has_null) {
++				out[i] = '\0';
++				break;
++			}
++			if (ch < 0x20 || ch > 0x7e) {
++				out[i] = '?';
++			}
++		}
++		return;
++	}
++
++	uint16_t u16[160];
++	if (n > sizeof(u16) / sizeof(u16[0])) {
++		n = sizeof(u16) / sizeof(u16[0]);
++	}
++	if (data_addr > UINT32_MAX - n * sizeof(uint16_t) ||
++	    copyin((user_addr_t)data_addr, u16, n * sizeof(uint16_t)) != 0) {
++		strlcpy(out, "?", capacity);
++		return;
++	}
++	for (size_t i = 0; i < n; i++) {
++		uint16_t ch = u16[i];
++		out[i] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '?';
++	}
++	out[n] = '\0';
++}
++
++static __attribute__((noinline)) void
++j7_trace_nsexception_detail(uint32_t fp, char *exc_name, size_t name_cap,
++    char *exc_reason, size_t reason_cap)
++{
++	uint32_t unwind = 0;
++	uint32_t exception_class[2] = {0};
++	uint32_t exc = 0;
++	uint32_t ivars[2] = {0};
++
++	strlcpy(exc_name, "?", name_cap);
++	strlcpy(exc_reason, "?", reason_cap);
++
++	/* 10B329 libc++abi/libobjc: thrown objc_exception sits at unwind + 0x20, with NSException* at +0. */
++	if (copyin((user_addr_t)fp - 12, &unwind, sizeof(unwind)) != 0 ||
++	    unwind < 0x30 || (unwind & 3) != 0 || unwind > UINT32_MAX - 0x24 ||
++	    copyin((user_addr_t)unwind, exception_class, sizeof(exception_class)) != 0 ||
++	    exception_class[0] != 0x432b2b00u || exception_class[1] != 0x474e5543u ||
++	    copyin((user_addr_t)unwind + 0x20, &exc, sizeof(exc)) != 0 ||
++	    exc == 0 || (exc & 3) != 0 || exc > UINT32_MAX - 0x10 ||
++	    copyin((user_addr_t)exc + 4, ivars, sizeof(ivars)) != 0) {
++		return;
++	}
++
++	j7_copy_cfstring(ivars[0], exc_name, name_cap);
++	j7_copy_cfstring(ivars[1], exc_reason, reason_cap);
++}
++
+ struct j7_springboard_exception {
+ 	int pid;
+ 	uint32_t cache_base;
++	uint32_t exec_base;
+ 	uint32_t throw_caller;
+-	uint32_t outer[3];
++	uint32_t outer[12];
+ 	char type[96];
++	char exc_name[48];
++	char exc_reason[160];
+ };
+ 
+ static LCK_GRP_DECLARE(j7_springboard_exception_group, "j7 springboard exception");
+@@ -1368,6 +1496,15 @@ j7_print_springboard_exception(const struct j7_springboard_exception *report)
+ 	printf("J7 SBX p=%d caller=%08x type=%s base=%08x out=%08x,%08x,%08x\n",
+ 	    report->pid, report->throw_caller, report->type, report->cache_base,
+ 	    report->outer[0], report->outer[1], report->outer[2]);
++	printf("J7 SBX2 p=%d exec=%08x name=%s\n",
++	    report->pid, report->exec_base, report->exc_name);
++	printf("J7 SBX3 p=%d reason=%s\n",
++	    report->pid, report->exc_reason);
++	printf("J7 SBX4 p=%d bt=%08x,%08x,%08x,%08x,%08x,%08x\n",
++	    report->pid, report->outer[3], report->outer[4], report->outer[5],
++	    report->outer[6], report->outer[7], report->outer[8]);
++	printf("J7 SBX5 p=%d bt=%08x,%08x,%08x\n",
++	    report->pid, report->outer[9], report->outer[10], report->outer[11]);
+ }
+ 
+ void j7_springboard_throw_snapshot(void);
+@@ -1445,14 +1582,33 @@ j7_trace_backboard_throw(proc_t p)
+ 		}
+ 		fp = frame.prev;
+ 	}
++	uint32_t exec_base = 0;
++	const mach_vm_address_t dyld_info = task_get_all_image_info_addr(current_task());
++	if (dyld_info != 0 && dyld_info <= UINT32_MAX - 12 && (dyld_info & 3) == 0) {
++		uint32_t dyld_hdr[3] = {0};
++		uint32_t first_load = 0;
++		if (copyin((user_addr_t)dyld_info, dyld_hdr, sizeof(dyld_hdr)) == 0 &&
++		    dyld_hdr[1] > 0 && dyld_hdr[2] != 0 && (dyld_hdr[2] & 3) == 0 &&
++		    copyin((user_addr_t)dyld_hdr[2], &first_load, sizeof(first_load)) == 0) {
++			exec_base = first_load;
++		}
++	}
+ 	struct j7_springboard_exception report = {
+ 		.pid = proc_getpid(p),
+ 		.cache_base = (uint32_t)cache_base,
++		.exec_base = exec_base,
+ 		.throw_caller = throw_caller,
+ 		.type = "?",
++		.exc_name = "?",
++		.exc_reason = "?",
+ 	};
+ 	if (type_frame != 0) {
+ 		j7_trace_backboard_type(type_frame, report.type, sizeof(report.type));
++		if (strcmp(report.type, "NSException") == 0) {
++			j7_trace_nsexception_detail(type_frame,
++			    report.exc_name, sizeof(report.exc_name),
++			    report.exc_reason, sizeof(report.exc_reason));
++		}
+ 	}
+ 	if (springboard) {
+ 		bool in_abi = false;
