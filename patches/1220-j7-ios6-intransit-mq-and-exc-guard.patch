@@ -1,0 +1,41 @@
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index cc691b9..b595f56 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -3113,9 +3113,12 @@ retry:
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
+ 	if (option64 & MACH64_SEND_J7_ARMV7_USER) {
+-		task_t receiver = j7_ipc_receiver_locked(port);
+-		if (receiver == TASK_NULL || task_pid(receiver) <= 0 ||
+-		    task_has_64Bit_addr(receiver)) {
++		const bool in_transit_user_port =
++		    !ip_is_kobject(port) && ip_in_transit(port) &&
++		    !task_has_64Bit_addr(current_task());
++		task_t receiver = in_transit_user_port ? TASK_NULL : j7_ipc_receiver_locked(port);
++		if (!in_transit_user_port && (receiver == TASK_NULL || task_pid(receiver) <= 0 ||
++		    task_has_64Bit_addr(receiver))) {
+ 			const bool trace = hdr->msgh_id == 0x10000000;
+ 			struct j7_springboard_mq_rejection report = {0};
+ 			uintptr_t carrier = 0;
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 8d8d2cc..17c4ed0 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -8597,6 +8597,16 @@ task_set_exc_guard_ctrl_port_default(
+ 		/* Disable protection for control ports for simulated binaries */
+ 		opts = TASK_CONTROL_PORT_OPTIONS_NONE;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	int j7_ios_init = 0;
++	if (!task_has_64Bit_addr(task) &&
++	    PE_parse_boot_argn("j7iosinit", &j7_ios_init, sizeof(j7_ios_init)) &&
++	    j7_ios_init == 1) {
++		/* iOS 6 ARMv7 binaries predate optional EXC_GUARD Mach port termination. */
++		task->task_exc_guard = TASK_EXC_GUARD_NONE;
++		opts = TASK_CONTROL_PORT_OPTIONS_NONE;
++	}
++#endif
+ 
+ 
+ 	task_set_control_port_options(task, opts);
