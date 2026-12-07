@@ -1,0 +1,17 @@
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index ac1eba0..4f8c9a1 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -518,9 +518,10 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 		 * Deprecated variables.  We still support these for
+ 		 * backwards compatibility purposes only.
+ 		 */
+-#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM64_BOARD_CONFIG_SWEET)
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM64_BOARD_CONFIG_SWEET) && !defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	/* SWEET: the macOS config runs the iOS userland, which wants the
+-	 * device-tree names (hw.machine iPhone10,3, hw.model D22AP). */
++	 * device-tree names (hw.machine iPhone10,3, hw.model D22AP).
++	 * A5XELTE/J7 iOS 6 also needs device-tree hw.machine (iPod4,1) and hw.model (N81AP). */
+ 	/* The following two are kludged for backward
+ 	 * compatibility. Use hw.product/hw.target for something
+ 	 * consistent instead. */
