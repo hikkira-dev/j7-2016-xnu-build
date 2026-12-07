@@ -1,0 +1,205 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 3564d92..9a6473a 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -567,6 +567,142 @@ j7_trace_launch_socket(proc_t proc, unsigned int code, uthread_t thread, int err
+ 	printf("J7 socket: pid=%d sc=%u fd=%d af=%d type=%d err=%d rc=%d path=%s\n",
+ 	    pid, code, fd, family, type, error, result, path);
+ }
++enum { J7_SB_ARGS = 4, J7_SB_FILES = 4 };
++
++struct j7_springboard_file {
++	unsigned int code;
++	int error;
++	int result;
++	char path[192];
++};
++
++static LCK_GRP_DECLARE(j7_sb_launch_group, "j7 springboard launch");
++static LCK_SPIN_DECLARE(j7_sb_launch_lock, &j7_sb_launch_group);
++static struct j7_springboard_launch {
++	pid_t pid;
++	int argc;
++	unsigned int captured;
++	bool truncated;
++	char argv[J7_SB_ARGS][96];
++	unsigned int next_file;
++	unsigned int file_count;
++	struct j7_springboard_file files[J7_SB_FILES];
++} j7_sb_launch;
++
++void j7_springboard_argv(pid_t pid, int argc, const char *args, size_t length);
++void j7_springboard_launch_snapshot(void);
++
++static void
++j7_springboard_print_file(pid_t pid, const struct j7_springboard_file *file)
++{
++	printf("J7 SBF p=%d sc=%u e=%d r=%d %s\n",
++	    pid, file->code, file->error, file->result, file->path);
++}
++
++static void
++j7_springboard_print_argv(const struct j7_springboard_launch *state)
++{
++	printf("J7 SBA p=%d argc=%d captured=%u trunc=%u\n",
++	    state->pid, state->argc, state->captured, (unsigned int)state->truncated);
++	for (unsigned int i = 0; i < state->captured; i++) {
++		printf("J7 SBA p=%d a%u=%s\n", state->pid, i, state->argv[i]);
++	}
++}
++
++void
++j7_springboard_argv(pid_t pid, int argc, const char *args, size_t length)
++{
++	if (!j7_job_trace_enabled()) {
++		return;
++	}
++
++	struct j7_springboard_launch state = { .pid = pid, .argc = argc };
++	while (state.captured < J7_SB_ARGS && (int)state.captured < argc) {
++		size_t len = strnlen(args, length);
++		if (len == length) {
++			break;
++		}
++		char *dst = state.argv[state.captured++];
++		size_t bytes = MIN(len, sizeof(state.argv[0]) - 1);
++		for (size_t i = 0; i < bytes; i++) {
++			unsigned char c = (unsigned char)args[i];
++			dst[i] = c >= 32 && c < 127 ? (char)c : '?';
++		}
++		state.truncated |= bytes < len;
++		args += len + 1;
++		length -= len + 1;
++	}
++	state.truncated |= (int)state.captured < argc;
++	lck_spin_lock(&j7_sb_launch_lock);
++	j7_sb_launch = state;
++	lck_spin_unlock(&j7_sb_launch_lock);
++	j7_springboard_print_argv(&state);
++}
++
++void
++j7_springboard_launch_snapshot(void)
++{
++	struct j7_springboard_launch state;
++	lck_spin_lock(&j7_sb_launch_lock);
++	state = j7_sb_launch;
++	lck_spin_unlock(&j7_sb_launch_lock);
++	if (state.pid == 0) {
++		return;
++	}
++	j7_springboard_print_argv(&state);
++	if (state.file_count == 0) {
++		printf("J7 SBF p=%d no matching plist syscalls\n", state.pid);
++	}
++	for (unsigned int i = 0; i < state.file_count; i++) {
++		unsigned int slot = (state.next_file + J7_SB_FILES - state.file_count + i) % J7_SB_FILES;
++		j7_springboard_print_file(state.pid, &state.files[slot]);
++	}
++}
++
++static __attribute__((noinline)) void
++j7_springboard_plist(proc_t proc, unsigned int code, uthread_t thread, int error)
++{
++	if (!j7_is_open_syscall(code) && code != SYS_getattrlist && code != SYS_getattrlistat &&
++	    code != SYS_stat && code != SYS_lstat && code != SYS_stat64 &&
++	    code != SYS_lstat64 && code != SYS_access) {
++		return;
++	}
++
++	struct j7_springboard_file file = {
++		.code = code,
++		.error = error,
++		.result = error == 0 ? thread->uu_rval[0] : -1,
++	};
++	const bool relative_arg = code == SYS_openat || code == SYS_openat_nocancel ||
++	    code == SYS_getattrlistat;
++	size_t copied;
++	if (copyinstr((user_addr_t)thread->uu_arg[relative_arg], file.path,
++	    sizeof(file.path), &copied) != 0 || copied < sizeof(".plist") ||
++	    strcmp(file.path + copied - sizeof(".plist"), ".plist") != 0) {
++		return;
++	}
++
++	static const char bundle[] = "/SpringBoard.app/";
++	static const char preferences[] = "com.apple.springboard.plist";
++	if (file.path[0] == '/' &&
++	    !j7_job_contains(file.path, copied, bundle, sizeof(bundle) - 1) &&
++	    !j7_job_contains(file.path, copied, preferences, sizeof(preferences) - 1)) {
++		return;
++	}
++
++	const pid_t pid = proc_pid(proc);
++	lck_spin_lock(&j7_sb_launch_lock);
++	if (j7_sb_launch.pid == pid) {
++		j7_sb_launch.files[j7_sb_launch.next_file] = file;
++		j7_sb_launch.next_file = (j7_sb_launch.next_file + 1) % J7_SB_FILES;
++		if (j7_sb_launch.file_count < J7_SB_FILES) {
++			j7_sb_launch.file_count++;
++		}
++	}
++	lck_spin_unlock(&j7_sb_launch_lock);
++	j7_springboard_print_file(pid, &file);
++}
++
+ static void
+ j7_trace_job_syscall(proc_t proc, unsigned int code, uthread_t thread, int error)
+ {
+@@ -574,6 +710,9 @@ j7_trace_job_syscall(proc_t proc, unsigned int code, uthread_t thread, int error
+ 	if (!j7_job_trace_enabled()) {
+ 		return;
+ 	}
++	if (strcmp(proc->p_comm, "SpringBoard") == 0) {
++		j7_springboard_plist(proc, code, thread, error);
++	}
+ 	j7_trace_launch_socket(proc, code, thread, error);
+ 	if (proc_pid(proc) < 2) {
+ 		return;
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index a417bd3..20f4327 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1083,6 +1083,7 @@ static thread_call_t j7_proc_snapshot_call;
+ extern void j7_task_snapshot_waits(task_t task, pid_t pid, unsigned int detail_time);
+ extern void j7_pid2_open_snapshot(void);
+ extern void j7_springboard_throw_snapshot(void);
++extern void j7_springboard_launch_snapshot(void);
+ void j7_iomfb_count_method(uint32_t selector, uint32_t result);
+ void j7_iomfb_swap_note(const uint32_t surface[3], uint32_t layer_mask, uint32_t aux_mask,
+     uint32_t color, bool color_set, uint32_t rows, const char status[3]);
+@@ -1563,6 +1564,7 @@ j7_proc_snapshot(__unused thread_call_param_t arg0, __unused thread_call_param_t
+ 		j7_amfi_snapshot(samples * 10);
+ 	}
+ 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, j7_proc_snapshot_row, &samples, NULL, NULL);
++	j7_springboard_launch_snapshot();
+ 	j7_springboard_throw_snapshot();
+ 	if (samples < 20) {
+ 		j7_proc_snapshot_schedule();
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 798bc75..0782419 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -360,6 +360,8 @@ SYSCTL_INT(_security_mac, OID_AUTO, platform_exec_logging, CTLFLAG_RW, &platform
+ static os_log_t peLog = OS_LOG_DEFAULT;
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++extern void j7_springboard_argv(pid_t pid, int argc, const char *args, size_t length);
++
+ struct j7_exec_trace {
+ 	pid_t pid;
+ 	char comm[MAXCOMLEN + 1];
+@@ -1459,6 +1461,14 @@ grade:
+ 		goto bad;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && DEVELOPMENT
++	if (imgp->ip_j7_exec_trace != NULL &&
++	    strcmp(imgp->ip_j7_exec_trace->path,
++	    "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) {
++		j7_springboard_argv(proc_pid(p), imgp->ip_argc, imgp->ip_startargv,
++		    (size_t)(imgp->ip_endargv - imgp->ip_startargv));
++	}
++#endif
+ 	AUDIT_ARG(argv, imgp->ip_startargv, imgp->ip_argc,
+ 	    imgp->ip_endargv - imgp->ip_startargv);
+ 	AUDIT_ARG(envv, imgp->ip_endargv, imgp->ip_envc,
