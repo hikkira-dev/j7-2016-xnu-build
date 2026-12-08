@@ -70,7 +70,8 @@ jobs:
             patches/1230-j7-ios6-springboard-exception-detail.patch \
             patches/1240-j7-ios6-a5xelte-hw-identity.patch \
             patches/1250-j7-ios6-fullscreen-and-keybag.patch \
-            patches/1260-j7-ios6-touch-and-keys.patch dxb/patches/
+            patches/1260-j7-ios6-touch-and-keys.patch \
+            patches/1270-j7-ios6-pmic-hsi2c-and-iokit-props.patch dxb/patches/
 
           python3 - dxb/build.sh <<'PY'
           import sys
@@ -115,6 +116,7 @@ jobs:
       - name: Verify patch and collect kernel
         run: |
           set -eu
+          git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1270-j7-ios6-pmic-hsi2c-and-iokit-props.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1260-j7-ios6-touch-and-keys.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1250-j7-ios6-fullscreen-and-keybag.patch"
           git -C dxb/xnu apply --reverse "$GITHUB_WORKSPACE/patches/1240-j7-ios6-a5xelte-hw-identity.patch"
@@ -188,6 +190,7 @@ jobs:
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1240-j7-ios6-a5xelte-hw-identity.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1250-j7-ios6-fullscreen-and-keybag.patch"
           git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1260-j7-ios6-touch-and-keys.patch"
+          git -C dxb/xnu apply "$GITHUB_WORKSPACE/patches/1270-j7-ios6-pmic-hsi2c-and-iokit-props.patch"
           kernel=dxb/fakeroot/System/Library/Kernels/kernel.development.a5xelte
           test -s "$kernel"
           mkdir -p out

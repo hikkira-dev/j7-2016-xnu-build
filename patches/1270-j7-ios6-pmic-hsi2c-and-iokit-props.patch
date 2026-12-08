@@ -1,0 +1,213 @@
+diff --git a/bsd/dev/a5xelte_keys.c b/bsd/dev/a5xelte_keys.c
+index 6504695..facc065 100644
+--- a/bsd/dev/a5xelte_keys.c
++++ b/bsd/dev/a5xelte_keys.c
+@@ -205,9 +205,11 @@ j7prime_keys_init(void)
+ 	const uint32_t *chosen = NULL;
+ 	int enabled = 1;
+ 	int forced = 0;
++	int j7iosinit = 0;
+ 	thread_t thread;
+ 	(void)PE_parse_boot_argn("j7keys", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("j7keys_layout", &forced, sizeof(forced));
++	(void)PE_parse_boot_argn("j7iosinit", &j7iosinit, sizeof(j7iosinit));
+ 	if (!enabled) {
+ 		printf("J7 KEYS: disabled\n");
+ 		return;
+@@ -229,6 +231,9 @@ j7prime_keys_init(void)
+ 		chosen = layout1;
+ 	} else if (j7k_layout_matches(layout2)) {
+ 		chosen = layout2;
++	} else if (j7iosinit) {
++		printf("J7 KEYS: falling back to verified Exynos7870 layout1\n");
++		chosen = layout1;
+ 	}
+ 	if (!chosen) {
+ 		printf("J7 KEYS: no ALIVE layout matched (see dump above); keys disabled\n");
+diff --git a/bsd/dev/a5xelte_touch.c b/bsd/dev/a5xelte_touch.c
+index c6814d4..7ca2d1f 100644
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1270,7 +1270,12 @@ j7prime_touch_start(void)
+  */
+ #define J7MMS_ADDR          0x90u       /* 7-bit 0x48 */
+ #define J7MMS_PMIC_HSI_PA   0x10510000u /* hsi2c0: S2MPU05 @ 0x66 */
++#define J7MMS_PMIC_MBOX_PA  0x10500000u /* hsi2c0 regs_mailbox page (+0x180) */
++#define J7MMS_PMIC_MBOX_OFF 0x1c0u      /* regs_mailbox + 0x40, bit 3 = AP direct */
+ #define J7MMS_PMIC_PINS_PA  0x10530000u /* pinctrl_mif: GPM0-0/1 */
++#define J7MMS_BATCHER_CON   0x500u
++#define J7MMS_BATCHER_STATE 0x504u
++#define J7MMS_BATCHER_INTEN 0x508u
+ #define J7MMS_S2MPU05_L34   0x50u       /* S2MPU05_REG_L34CTRL (tsp_dvdd) */
+ #define J7MMS_FINGERS       10u
+ 
+@@ -1439,40 +1444,62 @@ j7mms_read(uint8_t r0, uint8_t r1, uint8_t *rx, unsigned count)
+ static bool
+ j7mms_power_on_ldo34(void)
+ {
+-	vm_offset_t hsi = ml_io_map(J7MMS_PMIC_HSI_PA, 0x1000);
++	vm_offset_t hsi = ml_io_map(J7MMS_PMIC_HSI_PA, 0x2000);
+ 	vm_offset_t gpm = ml_io_map(J7MMS_PMIC_PINS_PA, 0x1000);
++	vm_offset_t mbox = ml_io_map(J7MMS_PMIC_MBOX_PA, 0x1000);
++	uint32_t old_con, old_pud, old_mbox, old_bcon, bstat;
+ 	uint8_t id = 0xff, ldo = 0xff, check = 0xff;
+ 
+-	if (!hsi || !gpm) {
++	if (!hsi || !gpm || !mbox) {
+ 		printf("J7 MMS: PMIC MMIO map failed\n");
+ 		return false;
+ 	}
+-	printf("J7 MMS: GPM0 con=%#x dat=%#x pud=%#x\n",
+-	    a5touch_read(gpm, 0), a5touch_read(gpm, 4), a5touch_read(gpm, 8));
++	old_con = a5touch_read(gpm, 0);
++	old_pud = a5touch_read(gpm, 8);
++	old_mbox = a5touch_read(mbox, J7MMS_PMIC_MBOX_OFF);
++	old_bcon = a5touch_read(hsi, J7MMS_BATCHER_CON);
++	bstat = a5touch_read(hsi, J7MMS_BATCHER_STATE);
++	printf("J7 MMS: GPM0 con=%#x dat=%#x pud=%#x mbox=%#x bcon=%#x bstat=%#x\n",
++	    old_con, a5touch_read(gpm, 4), old_pud, old_mbox, old_bcon, bstat);
++
++	/* Switch GPM0-0/1 from GPIO to HSI2C0 (func 2) with pull-ups enabled. */
++	a5touch_write(gpm, 8, (old_pud & ~0xfu) | 0xfu);
++	a5touch_write(gpm, 0, (old_con & ~0xffu) | 0x22u);
++	/* Direct AP HSI2C0 mode (matching i2c-exynos5.c when batcher is unused). */
++	a5touch_write(mbox, J7MMS_PMIC_MBOX_OFF, old_mbox | (1u << 3));
++	a5touch_write(hsi, J7MMS_BATCHER_INTEN, 0u);
++	a5touch_write(hsi, J7MMS_BATCHER_CON, 0u);
++	delay(100);
++
+ 	a5pmic_bus_init(hsi);
+ 	if (!a5pmic_read(hsi, 0x00, &id) || !a5pmic_read(hsi, J7MMS_S2MPU05_L34, &ldo)) {
+ 		printf("J7 MMS: S2MPU05 read failed\n");
+-		return false;
++		goto fail;
+ 	}
+ 	printf("J7 MMS: S2MPU05 ID=%#x LDO34=%#x\n", id, ldo);
+ 	if (id == 0x00 || id == 0xff) {
+ 		printf("J7 MMS: invalid S2MPU05 ID, leaving LDO34 untouched\n");
+-		return false;
++		goto fail;
+ 	}
+ 	/* LDO34 = 1.8 V + 0x3c * 25 mV = 3.30 V; bits [7:6] = 0b11 (always ON). */
+ 	if (ldo != 0xfcu) {
+ 		if (!a5pmic_write(hsi, J7MMS_S2MPU05_L34, 0xfcu)) {
+ 			printf("J7 MMS: S2MPU05 LDO34 write failed\n");
+-			return false;
++			goto fail;
+ 		}
+ 		if (!a5pmic_read(hsi, J7MMS_S2MPU05_L34, &check)) {
+ 			printf("J7 MMS: S2MPU05 LDO34 readback failed\n");
+-			return false;
++			goto fail;
+ 		}
+ 		printf("J7 MMS: S2MPU05 LDO34 enabled -> %#x\n", check);
+ 	}
+ 	j7t_sleep_ms(60);
+ 	return true;
++fail:
++	a5touch_write(mbox, J7MMS_PMIC_MBOX_OFF, old_mbox);
++	a5touch_write(gpm, 0, old_con);
++	a5touch_write(gpm, 8, old_pud);
++	return false;
+ }
+ 
+ static void
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 5135833..c706a80 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2576,10 +2576,20 @@ internal_io_service_match_property_table(
+ kern_return_t
+ is_io_service_match_property_table(
+ 	io_service_t service,
++	__unused uint32_t matching_offset,
+ 	io_string_t matching,
++	mach_msg_type_number_t matching_count,
+ 	boolean_t *matches )
+ {
+-	return kIOReturnUnsupported;
++	if (!j7_iokit_legacy_task()) {
++		return kIOReturnUnsupported;
++	}
++	if (matching_count == 0 || matching_count > sizeof(io_string_t) ||
++	    matching[matching_count - 1] != '\0') {
++		return kIOReturnBadArgument;
++	}
++	return internal_io_service_match_property_table(service, matching,
++	    matching_count, matches);
+ }
+ 
+ 
+@@ -3800,7 +3810,54 @@ is_io_registry_entry_get_properties(
+ 	io_buf_ptr_t *properties,
+ 	mach_msg_type_number_t *propertiesCnt )
+ {
+-	return kIOReturnUnsupported;
++	if (!j7_iokit_legacy_task()) {
++		return kIOReturnUnsupported;
++	}
++
++	kern_return_t       err = kIOReturnSuccess;
++	unsigned int        len;
++	OSObject *          compatProperties;
++	OSSerialize *       s;
++
++	CHECK( IORegistryEntry, registry_entry, entry );
++
++	s = OSSerialize::withCapacity(4096);
++	if (!s) {
++		return kIOReturnNoMemory;
++	}
++
++	compatProperties = entry->copyProperty(gIOUserServicePropertiesKey);
++	if (!compatProperties
++	    && IOTaskRegistryCompatibility(current_task())) {
++		compatProperties = entry->copyProperty(gIOCompatibilityPropertiesKey);
++	}
++
++	if (compatProperties) {
++		OSDictionary * dict = entry->dictionaryWithProperties();
++		if (!dict) {
++			err = kIOReturnNoMemory;
++		} else {
++			dict->removeObject(gIOUserServicePropertiesKey);
++			dict->removeObject(gIOCompatibilityPropertiesKey);
++			dict->merge(OSDynamicCast(OSDictionary, compatProperties));
++			if (!dict->serialize(s)) {
++				err = kIOReturnUnsupported;
++			}
++			dict->release();
++		}
++		compatProperties->release();
++	} else if (!entry->serializeProperties(s)) {
++		err = kIOReturnUnsupported;
++	}
++
++	if (kIOReturnSuccess == err) {
++		len = s->getLength();
++		*propertiesCnt = len;
++		err = copyoutkdata( s->text(), len, properties );
++	}
++	s->release();
++
++	return err;
+ }
+ 
+ #if CONFIG_MACF
+diff --git a/osfmk/device/device.defs b/osfmk/device/device.defs
+index 72f2bde..2430cc3 100644
+--- a/osfmk/device/device.defs
++++ b/osfmk/device/device.defs
+@@ -438,7 +438,12 @@ routine io_registry_entry_get_name_in_plane(
+ 
+ routine io_service_match_property_table(
+ 	    service		: io_object_t;
++#if KERNEL_SERVER
++	in  matching_offset	: uint32_t;
++	in  matching		: iokit_inline_matching_t;
++#else
+ 	in  matching		: io_string_t;
++#endif
+ 	out matches		: boolean_t
+ 	);
+ 
