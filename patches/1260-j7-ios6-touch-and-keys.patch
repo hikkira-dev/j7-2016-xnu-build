@@ -1,0 +1,780 @@
+diff --git a/bsd/dev/a5xelte_keys.c b/bsd/dev/a5xelte_keys.c
+--- a/bsd/dev/a5xelte_keys.c
++++ b/bsd/dev/a5xelte_keys.c
+@@ -258,8 +258,10 @@
+ 	a5_keys_started = true;
+ 	{
+ 		int j7hw = 0;
++		int j7iosinit = 0;
+ 		(void)PE_parse_boot_argn("j7hw", &j7hw, sizeof(j7hw));
+-		if (j7hw) {
++		(void)PE_parse_boot_argn("j7iosinit", &j7iosinit, sizeof(j7iosinit));
++		if (j7hw || j7iosinit) {
+ 			j7prime_keys_init();
+ 			return;
+ 		}
+diff --git a/bsd/dev/a5xelte_touch.c b/bsd/dev/a5xelte_touch.c
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1255,6 +1255,440 @@
+ }
+ 
+ 
++/*
++ * Samsung Galaxy J7 2016 (SM-J710F, j7xelte, Exynos7870) Melfas MMS438 touch.
++ * Selected when j7iosinit=1 (disable with j7touch=0).
++ *
++ * Verified from live SM-J710F DT & TWRP:
++ *   I2C1: 0x13840000 (S3C2440 layout), 7-bit address 0x48 (0x90/0x91)
++ *   Pins: pinctrl_touch 0x139d0000 (GPC3-0 SDA, GPC3-1 SCL, GPC3-2 active-low IRQ)
++ *   Clock: CMU_PERI 0x101f0000 + 0x810 bits 3 (BUSP1_PERIC0_HCLK) & 23 (I2C1_PCLK)
++ *   Power: S2MPU05 PMIC @ 0x66 on hsi2c0 (0x10510000, GPM0 @ 0x10530000),
++ *          LDO34 (reg 0x50) = 3.30 V (0x3c | 0xc0 = 0xfc).
++ *          PMIC is touched ONLY if MMS438 does not already ACK on 0x48.
++ *   Resolution: 720 x 1280, MIP 4.0 8-byte event packets.
++ */
++#define J7MMS_ADDR          0x90u       /* 7-bit 0x48 */
++#define J7MMS_PMIC_HSI_PA   0x10510000u /* hsi2c0: S2MPU05 @ 0x66 */
++#define J7MMS_PMIC_PINS_PA  0x10530000u /* pinctrl_mif: GPM0-0/1 */
++#define J7MMS_S2MPU05_L34   0x50u       /* S2MPU05_REG_L34CTRL (tsp_dvdd) */
++#define J7MMS_FINGERS       10u
++
++static vm_offset_t j7mms_pins;
++static bool j7mms_active[J7MMS_FINGERS];
++static uint16_t j7mms_x[J7MMS_FINGERS], j7mms_y[J7MMS_FINGERS];
++static unsigned j7mms_i2c_errors;
++static uint16_t j7mms_max_x = 720, j7mms_max_y = 1280;
++
++static bool
++j7mms_msg(bool receive, uint8_t *bytes, unsigned count)
++{
++	vm_offset_t i2c = j7t_i2c;
++	const uint32_t mode = receive ? 0x90u : 0xd0u;
++	bool ok = false;
++
++	if (!count || count > 128) {
++		return false;
++	}
++	for (unsigned n = 0; n < 5000; n++) {
++		if (!(a5touch_read(i2c, 4) & 0x20u)) {
++			break;
++		}
++		if (n == 4999) {
++			if (++j7mms_i2c_errors <= 12) {
++				printf("J7 MMS: I2C busy before msg\n");
++			}
++			return false;
++		}
++		delay(1);
++	}
++	a5touch_write(i2c, 0, j7t_con);
++	a5touch_write(i2c, 0x10, 7u);
++	a5touch_write(i2c, 4, mode);
++	a5touch_write(i2c, 0xc, J7MMS_ADDR | (receive ? 1u : 0u));
++	delay(1);
++	a5touch_write(i2c, 4, mode | 0x20u);
++	if (!a5touch_wait_irq(i2c)) {
++		if (++j7mms_i2c_errors <= 12) {
++			printf("J7 MMS: I2C addr timeout rx=%d stat=%#x con=%#x\n",
++			    receive, a5touch_read(i2c, 4), a5touch_read(i2c, 0));
++		}
++		goto out;
++	}
++	if (a5touch_read(i2c, 4) & 1u) {
++		if (++j7mms_i2c_errors <= 12) {
++			printf("J7 MMS: I2C addr NACK rx=%d stat=%#x\n",
++			    receive, a5touch_read(i2c, 4));
++		}
++		goto out;
++	}
++	for (unsigned n = 0; n < count; n++) {
++		if (receive) {
++			if (n + 1 == count) {
++				a5touch_write(i2c, 0, a5touch_read(i2c, 0) & ~0x80u);
++			}
++		} else {
++			a5touch_write(i2c, 0xc, bytes[n]);
++			delay(1);
++		}
++		a5touch_clear_irq(i2c);
++		if (!a5touch_wait_irq(i2c)) {
++			if (++j7mms_i2c_errors <= 12) {
++				printf("J7 MMS: I2C data timeout rx=%d byte=%u stat=%#x\n",
++				    receive, n, a5touch_read(i2c, 4));
++			}
++			goto out;
++		}
++		if (receive) {
++			bytes[n] = (uint8_t)a5touch_read(i2c, 0xc);
++		} else if (a5touch_read(i2c, 4) & 1u) {
++			if (++j7mms_i2c_errors <= 12) {
++				printf("J7 MMS: I2C data NACK byte=%u stat=%#x\n",
++				    n, a5touch_read(i2c, 4));
++			}
++			goto out;
++		}
++	}
++	ok = true;
++out:
++	a5touch_stop(i2c);
++	return ok;
++}
++
++/* Combined Repeated-START read (2-byte MIP4 register -> N-byte reply). */
++static bool
++j7mms_read_sr(uint8_t r0, uint8_t r1, uint8_t *rx, unsigned count)
++{
++	vm_offset_t i2c = j7t_i2c;
++	uint8_t wbuf[2] = {r0, r1};
++	bool ok = false;
++
++	if (!count || count > 128) {
++		return false;
++	}
++	for (unsigned n = 0; n < 5000; n++) {
++		if (!(a5touch_read(i2c, 4) & 0x20u)) {
++			break;
++		}
++		if (n == 4999) {
++			return false;
++		}
++		delay(1);
++	}
++	a5touch_write(i2c, 0, j7t_con);
++	a5touch_write(i2c, 0x10, 7u);
++	a5touch_write(i2c, 4, 0xd0u);
++	a5touch_write(i2c, 0xc, J7MMS_ADDR);
++	delay(1);
++	a5touch_write(i2c, 4, 0xf0u);
++	if (!a5touch_wait_irq(i2c) || (a5touch_read(i2c, 4) & 1u)) {
++		goto out;
++	}
++	for (unsigned n = 0; n < 2; n++) {
++		a5touch_write(i2c, 0xc, wbuf[n]);
++		delay(1);
++		a5touch_clear_irq(i2c);
++		if (!a5touch_wait_irq(i2c) || (a5touch_read(i2c, 4) & 1u)) {
++			goto out;
++		}
++	}
++	/* Repeated START into Master Receive */
++	a5touch_write(i2c, 0, j7t_con);
++	a5touch_write(i2c, 0xc, J7MMS_ADDR | 1u);
++	delay(1);
++	a5touch_write(i2c, 4, 0xb0u);
++	a5touch_clear_irq(i2c);
++	if (!a5touch_wait_irq(i2c) || (a5touch_read(i2c, 4) & 1u)) {
++		goto out;
++	}
++	for (unsigned n = 0; n < count; n++) {
++		if (n + 1 == count) {
++			a5touch_write(i2c, 0, a5touch_read(i2c, 0) & ~0x80u);
++		}
++		a5touch_clear_irq(i2c);
++		if (!a5touch_wait_irq(i2c)) {
++			goto out;
++		}
++		rx[n] = (uint8_t)a5touch_read(i2c, 0xc);
++	}
++	ok = true;
++out:
++	a5touch_stop(i2c);
++	return ok;
++}
++
++static bool j7mms_use_sr = true;
++
++static bool
++j7mms_read(uint8_t r0, uint8_t r1, uint8_t *rx, unsigned count)
++{
++	uint8_t wbuf[2] = {r0, r1};
++	for (unsigned attempt = 0; attempt < 3; attempt++) {
++		if (j7mms_use_sr && j7mms_read_sr(r0, r1, rx, count)) {
++			return true;
++		}
++		if (j7mms_msg(false, wbuf, 2) && j7mms_msg(true, rx, count)) {
++			j7mms_use_sr = false;
++			return true;
++		}
++		delay(500);
++	}
++	return false;
++}
++
++static bool
++j7mms_power_on_ldo34(void)
++{
++	vm_offset_t hsi = ml_io_map(J7MMS_PMIC_HSI_PA, 0x1000);
++	vm_offset_t gpm = ml_io_map(J7MMS_PMIC_PINS_PA, 0x1000);
++	uint8_t id = 0xff, ldo = 0xff, check = 0xff;
++
++	if (!hsi || !gpm) {
++		printf("J7 MMS: PMIC MMIO map failed\n");
++		return false;
++	}
++	printf("J7 MMS: GPM0 con=%#x dat=%#x pud=%#x\n",
++	    a5touch_read(gpm, 0), a5touch_read(gpm, 4), a5touch_read(gpm, 8));
++	a5pmic_bus_init(hsi);
++	if (!a5pmic_read(hsi, 0x00, &id) || !a5pmic_read(hsi, J7MMS_S2MPU05_L34, &ldo)) {
++		printf("J7 MMS: S2MPU05 read failed\n");
++		return false;
++	}
++	printf("J7 MMS: S2MPU05 ID=%#x LDO34=%#x\n", id, ldo);
++	if (id == 0x00 || id == 0xff) {
++		printf("J7 MMS: invalid S2MPU05 ID, leaving LDO34 untouched\n");
++		return false;
++	}
++	/* LDO34 = 1.8 V + 0x3c * 25 mV = 3.30 V; bits [7:6] = 0b11 (always ON). */
++	if (ldo != 0xfcu) {
++		if (!a5pmic_write(hsi, J7MMS_S2MPU05_L34, 0xfcu)) {
++			printf("J7 MMS: S2MPU05 LDO34 write failed\n");
++			return false;
++		}
++		if (!a5pmic_read(hsi, J7MMS_S2MPU05_L34, &check)) {
++			printf("J7 MMS: S2MPU05 LDO34 readback failed\n");
++			return false;
++		}
++		printf("J7 MMS: S2MPU05 LDO34 enabled -> %#x\n", check);
++	}
++	j7t_sleep_ms(60);
++	return true;
++}
++
++static void
++j7mms_release_contacts(void)
++{
++	for (unsigned slot = 0; slot < J7MMS_FINGERS; slot++) {
++		if (j7mms_active[slot]) {
++			sweet_hid_touch((int)slot, 0, j7mms_x[slot], j7mms_y[slot]);
++			j7mms_active[slot] = false;
++		}
++	}
++}
++
++static bool
++j7mms_hw_init(void)
++{
++	vm_offset_t cmu = ml_io_map(J7T_CMU_PERI_PA, 0x1000);
++	vm_offset_t pins = ml_io_map(J7T_PINS_PA, 0x1000);
++	uint32_t need = J7T_GATE_BUS | J7T_GATE_I2C1;
++	uint32_t gate, con, pud;
++	uint8_t prod[17] = {0};
++	uint8_t res[7] = {0};
++	int allow_clk = 1;
++
++	if (!cmu || !pins) {
++		printf("J7 MMS: MMIO mapping failed\n");
++		return false;
++	}
++	(void)PE_parse_boot_argn("j7touch_clk", &allow_clk, sizeof(allow_clk));
++	gate = a5touch_read(cmu, J7T_GATE_REG);
++	printf("J7 MMS: CMU_PERI gate %#x (need %#x)\n", gate, need);
++	if ((gate & need) != need) {
++		if (!allow_clk) {
++			printf("J7 MMS: I2C1 clock gate off and j7touch_clk=0\n");
++			return false;
++		}
++		a5touch_write(cmu, J7T_GATE_REG, gate | need);
++		delay(100);
++		gate = a5touch_read(cmu, J7T_GATE_REG);
++		printf("J7 MMS: CMU_PERI gate now %#x\n", gate);
++		if ((gate & need) != need) {
++			printf("J7 MMS: I2C1 clock gate did not enable\n");
++			return false;
++		}
++	}
++	con = a5touch_read(pins, 0);
++	pud = a5touch_read(pins, 8);
++	printf("J7 MMS: GPC3 con=%#x dat=%#x pud=%#x\n", con, a5touch_read(pins, 4), pud);
++	/* GPC3-0/1 = SDA/SCL (func 2, pull-up); leave GPC3-2 as input/EINT with pull-up. */
++	a5touch_write(pins, 8, (pud & ~0x3fu) | 0x3fu);
++	a5touch_write(pins, 0, (con & ~0xfffu) | 0x022u);
++	delay(100);
++	j7mms_pins = pins;
++	j7t_i2c = ml_io_map(J7T_I2C_PA, 0x1000);
++	if (!j7t_i2c) {
++		printf("J7 MMS: I2C1 mapping failed\n");
++		return false;
++	}
++	printf("J7 MMS: I2C1 con=%#x stat=%#x lc=%#x\n",
++	    a5touch_read(j7t_i2c, 0), a5touch_read(j7t_i2c, 4), a5touch_read(j7t_i2c, 0x10));
++
++	if (!j7mms_read(0x01, 0x00, prod, 16)) {
++		printf("J7 MMS: no initial reply at 0x48; trying S2MPU05 LDO34 power-on\n");
++		if (!j7mms_power_on_ldo34() || !j7mms_read(0x01, 0x00, prod, 16)) {
++			printf("J7 MMS: MMS438 not responding at 0x48\n");
++			return false;
++		}
++	}
++	prod[16] = 0;
++	if (j7mms_read(0x01, 0x10, res, 7)) {
++		uint16_t mx = (uint16_t)(res[0] | ((unsigned)res[1] << 8));
++		uint16_t my = (uint16_t)(res[2] | ((unsigned)res[3] << 8));
++		if (mx >= 320 && mx <= 2048 && my >= 480 && my <= 3072) {
++			j7mms_max_x = mx;
++			j7mms_max_y = my;
++		}
++	}
++	printf("J7 MMS: product=[%s] max=%ux%u sr=%d irq=%u\n",
++	    (const char *)prod, j7mms_max_x, j7mms_max_y, j7mms_use_sr ? 1 : 0,
++	    (unsigned)!!(a5touch_read(pins, 4) & 4u));
++	/* Disable ESD alerts if supported (MIP_R0_CTRL=0x06, MIP_R1_CTRL_DISABLE_ESD_ALERT=0x18). */
++	{
++		uint8_t cmd[3] = {0x06, 0x18, 0x01};
++		(void)j7mms_msg(false, cmd, 3);
++	}
++	return true;
++}
++
++static void
++j7mms_handle_events(const uint8_t *buf, unsigned sz, int verbose)
++{
++	static unsigned lines;
++	for (unsigned i = 0; i + 8 <= sz; i += 8) {
++		const uint8_t *tmp = buf + i;
++		if (!(tmp[0] & 0x40u)) {
++			continue; /* non-screen (touchkey) */
++		}
++		unsigned raw_id = tmp[0] & 0x0fu;
++		if (raw_id == 0 || raw_id > J7MMS_FINGERS) {
++			continue;
++		}
++		unsigned slot = raw_id - 1;
++		bool down = (tmp[0] & 0x80u) != 0;
++		unsigned x = (unsigned)tmp[2] | (((unsigned)tmp[1] & 0x0fu) << 8);
++		unsigned y = (unsigned)tmp[3] | ((((unsigned)tmp[1] >> 4) & 0x0fu) << 8);
++		if (j7mms_max_x && j7mms_max_x != 720) {
++			x = (x * 720u) / j7mms_max_x;
++		}
++		if (j7mms_max_y && j7mms_max_y != 1280) {
++			y = (y * 1280u) / j7mms_max_y;
++		}
++		if (x >= 720) {
++			x = 719;
++		}
++		if (y >= 1280) {
++			y = 1279;
++		}
++		if (down) {
++			if ((verbose || lines < 64) && (!j7mms_active[slot] ||
++			    j7mms_x[slot] != x || j7mms_y[slot] != y)) {
++				printf("J7 MMS: contact slot=%u x=%u y=%u z=%u\n",
++				    slot, x, y, tmp[4]);
++				lines++;
++			}
++			j7mms_x[slot] = (uint16_t)x;
++			j7mms_y[slot] = (uint16_t)y;
++			j7mms_active[slot] = true;
++			sweet_hid_touch((int)slot, 1, (int)x, (int)y);
++		} else if (j7mms_active[slot]) {
++			if (verbose || lines < 64) {
++				printf("J7 MMS: release slot=%u x=%u y=%u\n",
++				    slot, j7mms_x[slot], j7mms_y[slot]);
++				lines++;
++			}
++			sweet_hid_touch((int)slot, 0, j7mms_x[slot], j7mms_y[slot]);
++			j7mms_active[slot] = false;
++		}
++	}
++}
++
++static void
++j7mms_thread(void *arg, wait_result_t result)
++{
++	int verbose = 0;
++	unsigned bad = 0;
++	(void)arg;
++	(void)result;
++	(void)PE_parse_boot_argn("j7touch_log", &verbose, sizeof(verbose));
++	if (!j7mms_hw_init()) {
++		thread_terminate_self();
++		return;
++	}
++	printf("J7 MMS: worker running\n");
++	for (;;) {
++		/* GPC3-2 is active-low IRQ held low while an event packet is pending. */
++		if (!(a5touch_read(j7mms_pins, 4) & 4u)) {
++			uint8_t info = 0;
++			if (!j7mms_read(0x02, 0x10, &info, 1)) {
++				if (++bad >= 50) {
++					printf("J7 MMS: too many I2C errors, worker stopped\n");
++					break;
++				}
++				j7t_sleep_ms(20);
++				continue;
++			}
++			bad = 0;
++			unsigned sz = info & 0x7fu;
++			unsigned cat = (info >> 7) & 1u;
++			if (sz > 0 && sz <= 120) {
++				uint8_t pkt[120];
++				if (j7mms_read(0x02, 0x11, pkt, sz)) {
++					if (cat == 0) {
++						j7mms_handle_events(pkt, sz, verbose);
++					} else {
++						printf("J7 MMS: alert type=%u sz=%u\n", pkt[0], sz);
++					}
++				}
++			}
++			j7t_sleep_ms(4);
++		} else {
++			j7t_sleep_ms(8);
++		}
++	}
++	j7mms_release_contacts();
++	thread_terminate_self();
++}
++
++static void
++j7xelte_mms_touch_start(void)
++{
++	thread_t thread;
++	int enabled = 1;
++	int pri = 28;
++	int div = 1;
++	(void)PE_parse_boot_argn("j7touch", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("J7 MMS: disabled\n");
++		return;
++	}
++	(void)PE_parse_boot_argn("j7touch_pri", &pri, sizeof(pri));
++	(void)PE_parse_boot_argn("j7touch_div", &div, sizeof(div));
++	if (pri < 4 || pri > 80) {
++		pri = 28;
++	}
++	if (div < 0 || div > 15) {
++		div = 1;
++	}
++	j7t_con = 0xe0u | (unsigned)div;
++	printf("J7 MMS: starting worker pri=%d con=%#x\n", pri, j7t_con);
++	if (kernel_thread_start_priority(j7mms_thread, NULL, pri, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("J7 MMS: thread start failed\n");
++	}
++}
++
+ void
+ a5xelte_touch_probe(void)
+ {
+@@ -1270,7 +1704,13 @@
+ 	uint32_t mifclk;
+ 	{
+ 		int j7hw = 0;
++		int j7iosinit = 0;
+ 		(void)PE_parse_boot_argn("j7hw", &j7hw, sizeof(j7hw));
++		(void)PE_parse_boot_argn("j7iosinit", &j7iosinit, sizeof(j7iosinit));
++		if (j7iosinit) {
++			j7xelte_mms_touch_start();
++			return;
++		}
+ 		if (j7hw) {
+ 			j7prime_touch_start();
+ 			return;
+diff --git a/iokit/Kernel/arm/hid/IOHIDEvent.cpp b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+--- a/iokit/Kernel/arm/hid/IOHIDEvent.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
+@@ -24,6 +24,7 @@
+ #include <AssertMacros.h>
+ #if KERNEL
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
+ #endif /*KERNEL*/
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdocumentation"
+@@ -1534,6 +1535,153 @@
+     SET_EVENT_VALUE(this, key, value, options, Double);
+ }
+ 
++
++static bool j7_ios6_hid_wire(void)
++{
++    static int sIos6Wire = -1;
++    if (sIos6Wire < 0) {
++        int v = 0;
++        PE_parse_boot_argn("j7iosinit", &v, sizeof(v));
++        sIos6Wire = v ? 1 : 0;
++    }
++    return sIos6Wire != 0;
++}
++
++typedef struct __attribute__((packed, aligned(4))) {
++    uint64_t timeStamp;
++    uint32_t options;
++    uint32_t eventCount;
++} J7IOHIDSystemQueueElement_iOS6;
++
++typedef struct __attribute__((packed, aligned(4))) {
++    uint32_t size;
++    uint32_t type;
++    uint32_t reserved0;
++    uint32_t reserved1;
++    uint32_t options;
++    uint8_t  depth;
++    uint8_t  pad[11];
++    uint16_t usagePage;
++    uint16_t usage;
++    uint32_t down;
++} J7IOHIDKeyboardEventData_iOS6;
++
++typedef struct __attribute__((packed, aligned(4))) {
++    uint32_t size;
++    uint32_t type;
++    uint32_t reserved0;
++    uint32_t reserved1;
++    uint32_t options;
++    uint8_t  depth;
++    uint8_t  pad[11];
++    IOFixed  x;
++    IOFixed  y;
++    IOFixed  z;
++    uint32_t transducerIndex;
++    uint32_t transducerType;
++    uint32_t identity;
++    uint32_t eventMask;
++    uint32_t childEventMask;
++    uint32_t buttonMask;
++    IOFixed  pressure;
++    IOFixed  auxPressure;
++    IOFixed  twist;
++    uint32_t orientationType;
++    IOFixed  quality;
++    IOFixed  density;
++    IOFixed  irregularity;
++    IOFixed  majorRadius;
++    IOFixed  minorRadius;
++} J7IOHIDDigitizerEventData_iOS6;
++
++static IOByteCount j7_ios6_event_data_size(const IOHIDEventData *d)
++{
++    if (!d) {
++        return 0;
++    }
++    if (d->type == kIOHIDEventTypeKeyboard) {
++        return sizeof(J7IOHIDKeyboardEventData_iOS6); /* 0x28 */
++    }
++    if (d->type == kIOHIDEventTypeDigitizer) {
++        return sizeof(J7IOHIDDigitizerEventData_iOS6); /* 0x68 */
++    }
++    return d->size + 16;
++}
++
++static IOByteCount j7_ios6_write_event_data(const IOHIDEventData *d, uint8_t depth, UInt8 *dst, IOByteCount avail)
++{
++    if (!d) {
++        return 0;
++    }
++    if (d->type == kIOHIDEventTypeKeyboard) {
++        if (avail < sizeof(J7IOHIDKeyboardEventData_iOS6)) {
++            return 0;
++        }
++        const IOHIDKeyboardEventData *src = (const IOHIDKeyboardEventData *)d;
++        J7IOHIDKeyboardEventData_iOS6 out = {};
++        out.size      = (uint32_t)sizeof(out);
++        out.type      = (uint32_t)kIOHIDEventTypeKeyboard;
++        out.options   = 1u | (d->options & 0xffff0000u);
++        out.depth     = depth;
++        out.usagePage = src->usagePage;
++        out.usage     = src->usage;
++        out.down      = src->down;
++        bcopy(&out, dst, sizeof(out));
++        return sizeof(out);
++    }
++    if (d->type == kIOHIDEventTypeDigitizer) {
++        if (avail < sizeof(J7IOHIDDigitizerEventData_iOS6)) {
++            return 0;
++        }
++        const IOHIDDigitizerEventData *src = (const IOHIDDigitizerEventData *)d;
++        J7IOHIDDigitizerEventData_iOS6 out = {};
++        out.size            = (uint32_t)sizeof(out);
++        out.type            = (uint32_t)kIOHIDEventTypeDigitizer;
++        out.options         = 1u | d->options | (uint32_t)kIOHIDTransducerDisplayIntegrated;
++        out.depth           = depth;
++        out.x               = src->position.x;
++        out.y               = src->position.y;
++        out.z               = src->position.z;
++        out.transducerIndex = src->transducerIndex;
++        out.transducerType  = src->transducerType;
++        out.identity        = src->identity;
++        out.eventMask       = src->eventMask;
++        out.childEventMask  = depth == 0 ? src->eventMask : src->childEventMask;
++        out.buttonMask      = src->buttonMask;
++        out.pressure        = (d->options & kIOHIDTransducerTouch) ? 0x10000 : 0;
++        out.auxPressure     = src->auxPressure;
++        out.twist           = src->twist;
++        if (depth > 0) {
++            out.orientationType = 2; /* kIOHIDDigitizerOrientationTypeQuality */
++            out.quality         = 0x10000;
++            out.density         = 0x10000;
++            out.irregularity    = 0x10000;
++            out.majorRadius     = 0x50000;
++            out.minorRadius     = 0x50000;
++        }
++        bcopy(&out, dst, sizeof(out));
++        return sizeof(out);
++    }
++    IOByteCount need = d->size + 16;
++    if (avail < need || d->size < 16) {
++        return 0;
++    }
++    for (unsigned i = 0; i < 32; i++) {
++        dst[i] = 0;
++    }
++    uint32_t sz32 = (uint32_t)need;
++    uint32_t ty32 = (uint32_t)d->type;
++    uint32_t op32 = (uint32_t)d->options;
++    bcopy(&sz32, dst + 0, 4);
++    bcopy(&ty32, dst + 4, 4);
++    bcopy(&op32, dst + 16, 4);
++    dst[20] = depth;
++    if (d->size > 16) {
++        bcopy(((const UInt8 *)d) + 16, dst + 32, d->size - 16);
++    }
++    return need;
++}
++
+ //==============================================================================
+ // IOHIDEvent::getLength
+ //==============================================================================
+@@ -1548,6 +1696,23 @@
+ //==============================================================================
+ IOByteCount IOHIDEvent::getLength(UInt32 * count)
+ {
++    if (j7_ios6_hid_wire()) {
++        IOByteCount length = j7_ios6_event_data_size(_data) + sizeof(J7IOHIDSystemQueueElement_iOS6);
++        if ( _children )
++        {
++            UInt32 i, childCount = _children->getCount();
++            for (i = 0; i < childCount; i++) {
++                IOHIDEvent *child = (IOHIDEvent *)_children->getObject(i);
++                if (child) {
++                    length += child->getLength(count) - sizeof(J7IOHIDSystemQueueElement_iOS6);
++                }
++            }
++        }
++        if ( count )
++            *count = *count + 1;
++        return length;
++    }
++
+     IOByteCount length = _data->size;
+ 
+     length += sizeof(IOHIDSystemQueueElement);
+@@ -1721,6 +1886,33 @@
+ //==============================================================================
+ IOByteCount IOHIDEvent::readBytes(void * bytes, IOByteCount withLength)
+ {
++    if (j7_ios6_hid_wire()) {
++        if (withLength < sizeof(J7IOHIDSystemQueueElement_iOS6)) {
++            return 0;
++        }
++        J7IOHIDSystemQueueElement_iOS6 *qe = (J7IOHIDSystemQueueElement_iOS6 *)bytes;
++        qe->timeStamp  = _timeStamp;
++        qe->options    = _options;
++        qe->eventCount = _eventCount;
++        UInt8 *dst = ((UInt8 *)bytes) + sizeof(J7IOHIDSystemQueueElement_iOS6);
++        IOByteCount rem = withLength - sizeof(J7IOHIDSystemQueueElement_iOS6);
++        IOByteCount written = j7_ios6_write_event_data(_data, 0, dst, rem);
++        if (!written) {
++            return 0;
++        }
++        if (_children) {
++            UInt32 childCount = _children->getCount();
++            for (UInt32 i = 0; i < childCount; i++) {
++                IOHIDEvent *child = (IOHIDEvent *)_children->getObject(i);
++                if (child) {
++                    IOByteCount cw = j7_ios6_write_event_data(child->_data, 1, dst + written, rem - written);
++                    written += cw;
++                }
++            }
++        }
++        return written;
++    }
++
+     IOHIDSystemQueueElement *   queueElement= NULL;
+     
+     if ( withLength < sizeof(IOHIDSystemQueueElement) )
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+@@ -237,6 +237,13 @@
+         entitlement->release();
+     }
+     if (!result) {
++        entitlement = copyClientEntitlement(owningTask, "com.apple.private.hid.manager.client");
++        if (entitlement) {
++            result = (entitlement == kOSBooleanTrue);
++            entitlement->release();
++        }
++    }
++    if (!result) {
+         proc_t      process;
+         process = (proc_t)get_bsdtask_info(owningTask);
+         char name[255];
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -96,6 +96,16 @@
+ 	/* What IOHIDFamily's "IOHIDEventServiceUserClient" personality merges in. */
+ 	setProperty("HIDServiceSupport", kOSBooleanTrue);
+ 	setProperty("IOUserClientClass", "IOHIDEventServiceUserClient");
++	{
++		OSDictionary *plugIns = OSDictionary::withCapacity(1);
++		OSString *hidLib = OSString::withCString("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin");
++		if (plugIns && hidLib) {
++			plugIns->setObject("0516B563-B15B-11DA-96EB-0014519758EF", hidLib);
++			setProperty("IOCFPlugInTypes", plugIns);
++		}
++		OSSafeReleaseNULL(plugIns);
++		OSSafeReleaseNULL(hidLib);
++	}
+ 	return true;
+ }
+ 
+@@ -295,7 +305,7 @@
+ {
+ 	IOUserClient *client;
+ 
+-	if (type != kIOHIDEventServiceUserClientType) {
++	if (type != 0 && type != kIOHIDEventServiceUserClientType) {
+ 		IOLog("SWEET HID: %s user client type 0x%x unsupported\n", getName(), (unsigned)type);
+ 		return super::newUserClient(owningTask, securityID, type, properties, handler);
+ 	}
+@@ -448,8 +458,17 @@
+ 		fLogicalH = 2560;
+ 	}
+ #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
+-	fPanelW = fLogicalW = 1080;
+-	fPanelH = fLogicalH = 1920;
++	{
++		int j7iosinit = 0;
++		PE_parse_boot_argn("j7iosinit", &j7iosinit, sizeof(j7iosinit));
++		if (j7iosinit) {
++			fPanelW = fLogicalW = 720;
++			fPanelH = fLogicalH = 1280;
++		} else {
++			fPanelW = fLogicalW = 1080;
++			fPanelH = fLogicalH = 1920;
++		}
++	}
+ #else
+ 	fPanelW = 1080;
+ 	fPanelH = 2400;
+@@ -502,8 +521,15 @@
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > fPanelW - 1 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > fPanelH - 1 - SWEET_TOUCH_EDGE_PX;
++		static int sJ7Ios6 = -1;
++		if (sJ7Ios6 < 0) {
++			int v = 0;
++			PE_parse_boot_argn("j7iosinit", &v, sizeof(v));
++			sJ7Ios6 = v ? 1 : 0;
++		}
++		fEdge[finger] = sJ7Ios6 ? false :
++		    (x < SWEET_TOUCH_EDGE_PX || x > fPanelW - 1 - SWEET_TOUCH_EDGE_PX ||
++		    y < SWEET_TOUCH_EDGE_PX || y > fPanelH - 1 - SWEET_TOUCH_EDGE_PX);
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
