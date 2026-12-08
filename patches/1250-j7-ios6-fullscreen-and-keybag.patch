@@ -1,0 +1,256 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index e0ff074..b1a4d91 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1536,6 +1536,8 @@ j7_trace_fatal_exception(proc_t p, int rv)
+ 	const bool has_fault_addr = ut->uu_exception == EXC_BAD_ACCESS;
+ 	const long long cache_off = cache_base == 0 ? 0 :
+ 	    (long long)regs->pc - (long long)cache_base;
++	extern int sweet_console_muted;
++	sweet_console_muted = 0;
+ 	printf("J7 fatal %s[%d] tid=%llu sig=%d exception=%d code=%#llx subcode=%#llx "
+ 	    "addr_valid=%u addr=%#llx pc=%08x lr=%08x sp=%08x cache_base=%#llx pc_cache_off=%lld\n",
+ 	    p->p_comm, proc_getpid(p), (unsigned long long)thread_tid(thread), WTERMSIG(rv),
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9c0e506..f1c8a02 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2479,7 +2479,7 @@ j7_blit_swap_layer(volatile uint32_t *framebuffer, uint32_t fbStride,
+ 					status = "geometry";
+ 					const int64_t left = MAX(0, dst.x), top = MAX(0, dst.y);
+ 					const int64_t right = MIN(720, (int64_t)dst.x + dst.width);
+-					const int64_t bottom = MIN(832, (int64_t)dst.y + dst.height);
++					const int64_t bottom = MIN(1280, (int64_t)dst.y + dst.height);
+ 					if (mode <= 1 && src.width == dst.width && src.height == dst.height &&
+ 					    left < right && top < bottom && src.x >= 0 && src.y >= 0 &&
+ 					    (int64_t)src.x + src.width <= surface->width &&
+@@ -2492,10 +2492,19 @@ j7_blit_swap_layer(volatile uint32_t *framebuffer, uint32_t fbStride,
+ 							const size_t sy = src.y + top - dst.y;
+ 							first = pixels[sy * (stride / 4) + sx];
+ 							for (int64_t y = top; y < bottom; y++) {
+ 								const auto *in = pixels + (sy + y - top) * (stride / 4) + sx;
+ 								auto *out = framebuffer + y * (fbStride / 4) + left;
+-								for (int64_t x = 0; x < right - left; x++) {
+-									out[x] = in[x];
++								const int64_t count = right - left;
++								if ((((uintptr_t)in | (uintptr_t)out) & 7) == 0 && (count & 1) == 0) {
++									const auto *in64 = reinterpret_cast<const uint64_t *>(reinterpret_cast<uintptr_t>(in));
++									auto *out64 = reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uintptr_t>(out));
++									for (int64_t x = 0; x < count / 2; x++) {
++										out64[x] = in64[x];
++									}
++								} else {
++									for (int64_t x = 0; x < count; x++) {
++										out[x] = in[x];
++									}
+ 								}
+ 							}
+ 							__asm__ volatile ("dsb sy" ::: "memory");
+@@ -2508,9 +2517,15 @@ j7_blit_swap_layer(volatile uint32_t *framebuffer, uint32_t fbStride,
+ 		}
+ 		surface->release();
+ 	}
+-	IOLog("J7 layer %u id=%u src=%d,%d,%d,%d dst=%d,%d,%d,%d mode=%x fmt=%08x stride=%u first=%08x %s\n",
+-	    layer, id, src.x, src.y, src.width, src.height, dst.x, dst.y, dst.width, dst.height,
+-	    mode, format, stride, first, status);
++	static uint32_t j7LayerLogs;
++	if (status[0] != 'c' || j7LayerLogs < 12) {
++		if (status[0] == 'c') {
++			j7LayerLogs++;
++		}
++		IOLog("J7 layer %u id=%u src=%d,%d,%d,%d dst=%d,%d,%d,%d mode=%x fmt=%08x stride=%u first=%08x %s\n",
++		    layer, id, src.x, src.y, src.width, src.height, dst.x, dst.y, dst.width, dst.height,
++		    mode, format, stride, first, status);
++	}
+ 	/* c=copied, m=mapping, g=geometry, l=layout, s=scanout, u=surface owned by another task, x=no such surface */
+ 	if (surface == NULL) {
+ 		return 'x';
+@@ -2624,9 +2639,17 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 			const uint32_t layerAuxMask = record[0xbc / 4];
+ 			const uint32_t packedColor = record[0xc0 / 4];
+ 			const bool setColor = ((layerMask & layerAuxMask) & 0x80000000u) != 0;
+-			IOLog("J7 IOMFB swap id=%u surfaceIDs=%u,%u,%u layerMask=0x%x auxMask=0x%x modes=%u,%u,%u bgSet=%d bg=0x%08x\n",
+-			    record[0], record[1], record[2], record[3], layerMask & 7, layerAuxMask & 7,
+-			    record[0xc8 / 4], record[0xcc / 4], record[0xd0 / 4], setColor, packedColor);
++#if DEVELOPMENT
++			static uint32_t j7SwapLogs;
++			const bool logSwap = j7SwapLogs < 12;
++			if (logSwap) {
++				j7SwapLogs++;
++			}
++			if (logSwap)
++#endif
++				IOLog("J7 IOMFB swap id=%u surfaceIDs=%u,%u,%u layerMask=0x%x auxMask=0x%x modes=%u,%u,%u bgSet=%d bg=0x%08x\n",
++				    record[0], record[1], record[2], record[3], layerMask & 7, layerAuxMask & 7,
++				    record[0xc8 / 4], record[0xcc / 4], record[0xd0 / 4], setColor, packedColor);
+ 			if (legacy) {
+ 				uint32_t rows = 0;
+ #if DEVELOPMENT
+@@ -2638,28 +2661,55 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ #if DEVELOPMENT
+ 				auto *framebuffer = j7_fbcon_layer_base(fFB->fPhys, fFB->fWidth,
+ 				    fFB->fHeight, fFB->fRowBytes);
+-				redraw = redraw || framebuffer != NULL;
++				const bool fullCover = framebuffer != NULL && record[1] != 0 &&
++				    record[0x88 / 4] == 0 && record[0x8c / 4] == 0 &&
++				    record[0x90 / 4] == fFB->fWidth && record[0x94 / 4] == fFB->fHeight;
++				if (fullCover) {
++					const uint64_t creator = sweet_surface_j7_creator();
++					layerStatus[0] = j7_blit_swap_layer(framebuffer, fFB->fRowBytes,
++					    record, 0, creator);
++					if (layerStatus[0] == 'c') {
++						sweet_console_muted = 1;
++						rows = fFB->fHeight;
++						fFB->fJ7Background = color;
++						fFB->fJ7Painted = true;
++						for (uint32_t layer = 1; layer < 3; layer++) {
++							layerStatus[layer] = j7_blit_swap_layer(framebuffer,
++							    fFB->fRowBytes, record, layer, creator);
++						}
++					} else {
++						redraw = true;
++					}
++				} else {
++					redraw = redraw || framebuffer != NULL;
++				}
++				if (!fullCover || layerStatus[0] != 'c') {
+ #endif
+-				if (redraw) {
+-					rows = j7_fbcon_present(fFB->fPhys, fFB->fWidth, fFB->fHeight,
+-					    fFB->fRowBytes, color);
+-					if (rows != 0) {
+-						fFB->fJ7Background = color;
+-						fFB->fJ7Painted = true;
++					if (redraw) {
++						rows = j7_fbcon_present(fFB->fPhys, fFB->fWidth, fFB->fHeight,
++						    fFB->fRowBytes, color);
++						if (rows != 0) {
++							fFB->fJ7Background = color;
++							fFB->fJ7Painted = true;
++						}
+ 					}
+-				}
+ #if DEVELOPMENT
+-				if (framebuffer != NULL) {
+-					const uint64_t creator = sweet_surface_j7_creator();
+-					for (uint32_t layer = 0; layer < 3; layer++) {
+-						layerStatus[layer] = j7_blit_swap_layer(rows != 0 ? framebuffer : NULL,
+-						    fFB->fRowBytes, record, layer, creator);
++					if (framebuffer != NULL) {
++						const uint64_t creator = sweet_surface_j7_creator();
++						for (uint32_t layer = 0; layer < 3; layer++) {
++							layerStatus[layer] = j7_blit_swap_layer(rows != 0 ? framebuffer : NULL,
++							    fFB->fRowBytes, record, layer, creator);
++						}
++						if (layerStatus[0] == 'c' || layerStatus[1] == 'c' || layerStatus[2] == 'c') {
++							sweet_console_muted = 1;
++						}
+ 					}
+ 				}
+ #endif
+ 				IOLockUnlock(fFB->fLock);
+ #if DEVELOPMENT
+ 				j7_iomfb_swap_note(&record[1], layerMask, layerAuxMask, color, setColor, rows, layerStatus);
++				if (logSwap)
+ #endif
+ 				IOLog("J7 IOMFB swap id=%u color=0x%08x scanout=%s rows=%u\n",
+ 				    record[0], color, rows ? "painted" : (redraw ? "unavailable" : "unchanged"), rows);
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index d11fe26..e5c7a12 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -34,6 +34,7 @@ enum {
+ 	kAKSSetSystem        = 5,
+ 	kAKSLoadBag          = 6,
+ 	kAKSGetLockState     = 7,
++	kAKSLockDevice       = 8,
+ 	kAKSUnlockDevice     = 9,
+ 	kAKSWrapKey          = 10,
+ 	kAKSUnwrapKey        = 11,
+@@ -188,6 +189,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	case kAKSOpen:
+ 	case kAKSUnloadBag:
+ 	case kAKSSetSystem:
++	case kAKSLockDevice:
+ 	case kAKSUnlockDevice:
+ 	case kAKSUnlockBag:
+ 	case kAKSLockBag:
+@@ -224,6 +226,13 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		break;
+ 	case kAKSGetDeviceState:
+ 	case kAKSGetExtDeviceState:
++		if (selector == kAKSGetDeviceState && out_struct == 0 &&
++		    out_scalars >= 1 && args->scalarOutput != NULL) {
++			/* iOS 6.1.3 MobileKeyBag MKBGetDeviceLockState: 3 = kMobileLockStateDisabled. */
++			args->scalarOutput[0] = 3;
++			args->scalarOutputCount = 1;
++			break;
++		}
+ 		args->scalarOutputCount = 0;
+ 		ret = sweet_aks_device_state(args);
+ 		break;
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 56e1c43..9a3b7c1 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -731,38 +731,20 @@ uint32_t
+ j7_fbcon_present(uint64_t phys, uint32_t width, uint32_t height,
+     uint32_t stride, uint32_t color)
+ {
+-	const uint32_t limit = fbcon_first_y;
+-	const uint32_t border = 8;
+ 	if (fbcon_base == NULL || phys != j7_fbcon_phys || width != fbcon_width ||
+-	    height != fbcon_height || stride != fbcon_stride ||
+-	    width <= 2 * border || limit <= 2 * border || limit >= height) {
++	    height != fbcon_height || stride != fbcon_stride || width == 0 || height == 0) {
+ 		return 0;
+ 	}
+ 
+ 	/* Use the console's existing write-combining XRGB8888 mapping. */
+-	for (uint32_t y = 0; y < limit; y++) {
++	for (uint32_t y = 0; y < height; y++) {
+ 		volatile uint32_t *line = fbcon_base + (size_t)y * (stride / 4);
+ 		for (uint32_t x = 0; x < width; x++) {
+-			line[x] = y < border || y >= limit - border ||
+-			    x < border || x >= width - border ? 0xffff00ffu : color;
+-		}
+-	}
+-	/* Inset the channel markers so the border remains visible. */
+-	const uint32_t inset = 16, square = 64;
+-	if (width >= 2 * (inset + square) && limit >= 2 * (inset + square)) {
+-		for (uint32_t y = 0; y < square; y++) {
+-			volatile uint32_t *top = fbcon_base + (size_t)(inset + y) * (stride / 4);
+-			volatile uint32_t *bottom = fbcon_base +
+-			    (size_t)(limit - inset - square + y) * (stride / 4);
+-			for (uint32_t x = 0; x < square; x++) {
+-				top[inset + x] = 0x00ff0000u;
+-				top[width - inset - square + x] = 0x0000ff00u;
+-				bottom[inset + x] = 0x000000ffu;
+-			}
++			line[x] = color;
+ 		}
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	return limit;
++	return height;
+ }
+ 
+ #if DEVELOPMENT
+@@ -773,7 +754,7 @@ volatile uint32_t *
+ j7_fbcon_layer_base(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride)
+ {
+ 	if (phys != j7_fbcon_phys || width != fbcon_width || height != fbcon_height ||
+-	    stride != fbcon_stride || width != 720 || height != 1280 || fbcon_first_y != 832) {
++	    stride != fbcon_stride || width != 720 || height != 1280) {
+ 		return NULL;
+ 	}
+ 	return fbcon_base;
+@@ -798,7 +779,7 @@ j7_fbcon_reserve_log_rows(uint64_t phys, uint64_t length)
+ 	}
+ 
+ 	j7_fbcon_phys = phys;
+-	fbcon_first_y = (rows - (rows + 2) / 3) * FBCON_ROW_PIXELS;
++	fbcon_first_y = 0;
+ }
+ #endif
+ 
