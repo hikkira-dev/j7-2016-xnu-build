@@ -1,0 +1,164 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 502610b..40b77d8 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2542,6 +2542,35 @@ j7_blit_swap_layer(volatile uint32_t *framebuffer, uint32_t fbStride,
+ 	}
+ 	return '?';
+ }
++extern "C" uint32_t j7_volume_state(unsigned int index);
++static volatile uint32_t *j7VolumeFramebuffer;
++
++extern "C" void
++j7_volume_draw(void)
++{
++	auto *fb = __atomic_load_n(&j7VolumeFramebuffer, __ATOMIC_ACQUIRE);
++	if (!fb) {
++		return;
++	}
++
++	// Left is Vol+, right is Vol-. Gray, yellow, blue, green show the
++	// furthest stage reached by the latest press of each button.
++	static const uint32_t colors[] = {0xff383838, 0xffffcc00, 0xff2080ff, 0xff20dc48};
++	for (unsigned int index = 0; index < 2; index++) {
++		const uint32_t color = colors[j7_volume_state(index)];
++		for (unsigned int y = 8; y < 24; y++) {
++			for (unsigned int x = 672; x < 688; x++) {
++				fb[y * 720 + x + index * 20] = color;
++			}
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++#else
++extern "C" void
++j7_volume_draw(void)
++{
++}
+ #endif
+ 
+ IOReturn
+@@ -2661,6 +2690,10 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ #if DEVELOPMENT
+ 				auto *framebuffer = j7_fbcon_layer_base(fFB->fPhys, fFB->fWidth,
+ 				    fFB->fHeight, fFB->fRowBytes);
++				if (framebuffer && fFB->fWidth == 720 && fFB->fHeight == 1280 &&
++				    fFB->fRowBytes == 720 * sizeof(uint32_t)) {
++					__atomic_store_n(&j7VolumeFramebuffer, framebuffer, __ATOMIC_RELEASE);
++				}
+ 				const bool fullCover = framebuffer != NULL && record[1] != 0 &&
+ 				    record[0x88 / 4] == 0 && record[0x8c / 4] == 0 &&
+ 				    record[0x90 / 4] == fFB->fWidth && record[0x94 / 4] == fFB->fHeight;
+@@ -2705,6 +2738,7 @@ IOMobileFramebufferUserClient::j7DisplayMethod(uint32_t selector, IOExternalMeth
+ 						}
+ 					}
+ 				}
++				j7_volume_draw();
+ #endif
+ 				IOLockUnlock(fFB->fLock);
+ #if DEVELOPMENT
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+index 731e8c8..84e6580 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
++++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
+@@ -33,6 +33,9 @@
+ #include "IOHIDFamilyTrace.h"
+ #include <pexpert/pexpert.h>
+ 
++extern void j7_volume_note_queue(IOHIDEventService *owner, IOHIDEvent *event, bool backboard);
++static const char kJ7BackboardVolumeClient[] = "J7BackboardVolumeClient";
++
+ #define kQueueSizeMin   0
+ #define kQueueSizeFake  128
+ #define kQueueSizeMax   16384
+@@ -253,6 +256,17 @@ bool IOHIDEventServiceUserClient::initWithTask(task_t owningTask, void * securit
+         goto exit;
+     }
+ 
++    {
++        proc_t process = (proc_t)get_bsdtask_info(owningTask);
++        if (process != PROC_NULL) {
++            char name[32] = {};
++            proc_name(proc_pid(process), name, sizeof(name));
++            if (strcmp(name, "backboardd") == 0) {
++                setProperty(kJ7BackboardVolumeClient, kOSBooleanTrue);
++            }
++        }
++    }
++
+     _owner        = NULL;
+     _commandGate  = NULL;
+     _state        = 0;
+@@ -639,6 +653,9 @@ void IOHIDEventServiceUserClient::enqueueEventGated( IOHIDEvent * event)
+         _lastEventTime = mach_continuous_time();
+         _lastEventType = event->getType();
+         Boolean result = _queue->enqueueEvent(event);
++        if (result && event->getType() == kIOHIDEventTypeKeyboard) {
++            j7_volume_note_queue(_owner, event, getProperty(kJ7BackboardVolumeClient) == kOSBooleanTrue);
++        }
+         if (result == false) {
+             _lastDroppedEventTime = _lastEventTime;
+             ++_droppedEventCount;
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 6b292d5..2a255e7 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -388,6 +388,41 @@ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+ static SweetHIDButtons *gSweetButtons;
+ static SweetHIDTouch *gSweetTouch;
+ 
++extern "C" void j7_volume_draw(void);
++
++// One result for each button's last press. The queue callback runs during
++// dispatchEvent, before sweet_hid_key draws the completed result.
++enum { kVolumeSeen = 1, kVolumeOtherQueue, kVolumeBackboardQueue };
++static uint32_t j7VolumeState[2];
++
++extern "C" uint32_t
++j7_volume_state(unsigned int index)
++{
++	return __atomic_load_n(&j7VolumeState[index], __ATOMIC_RELAXED);
++}
++
++void
++j7_volume_note_queue(IOHIDEventService *owner, IOHIDEvent *event, bool backboard)
++{
++	if (owner != gSweetButtons || event->getType() != kIOHIDEventTypeKeyboard ||
++	    event->getIntegerValue(kIOHIDEventFieldKeyboardUsagePage, 0) != kHIDPage_Consumer ||
++	    event->getIntegerValue(kIOHIDEventFieldKeyboardDown, 0) == 0) {
++		return;
++	}
++	const auto usage = event->getIntegerValue(kIOHIDEventFieldKeyboardUsage, 0);
++	if (usage != kHIDUsage_Csmr_VolumeIncrement && usage != kHIDUsage_Csmr_VolumeDecrement) {
++		return;
++	}
++	auto *state = &j7VolumeState[usage == kHIDUsage_Csmr_VolumeDecrement];
++	if (backboard) {
++		__atomic_store_n(state, kVolumeBackboardQueue, __ATOMIC_RELAXED);
++	} else {
++		uint32_t expected = kVolumeSeen;
++		__atomic_compare_exchange_n(state, &expected, kVolumeOtherQueue, false,
++		    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++	}
++}
++
+ bool
+ SweetHIDButtons::start(IOService *provider)
+ {
+@@ -603,9 +638,16 @@ sweet_hid_key(int key, int down)
+ 		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
+ 	};
+ 
++	const bool volumePress = down && (key == 1 || key == 2);
++	if (volumePress) {
++		__atomic_store_n(&j7VolumeState[key - 1], kVolumeSeen, __ATOMIC_RELAXED);
++	}
+ 	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
+ 		gSweetButtons->key(usages[key], down != 0);
+ 	}
++	if (volumePress) {
++		j7_volume_draw();
++	}
+ }
+ 
+ extern "C" void
